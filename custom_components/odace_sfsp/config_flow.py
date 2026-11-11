@@ -128,27 +128,48 @@ def _normalize_uuid(uuid_raw: str, fmt: str) -> str:
 # Helpers partagés
 # ---------------------------------------------------------------------------
 
+def _read_adapter_mac(hci_name: str) -> str | None:
+    """MAC d'un adaptateur (synchrone, executor).
+
+    hciconfig d'abord, puis le canal de gestion du noyau s'il est absent.
+    Retourne ``00:00:00:00:00:00`` pour une interface fantôme, None si l'adresse
+    ne peut pas être lue.
+    """
+    mac = read_controller_mac(hci_name)
+    if mac is not None:
+        return mac.upper()
+    from .mgmt import controller_info  # noqa: PLC0415
+    from .sender import hci_index_from_name  # noqa: PLC0415
+    info = controller_info(hci_index_from_name(hci_name))
+    if info is None:
+        return None
+    # {} : contrôleur non configuré, c'est-à-dire une interface fantôme
+    return (info.get("address") or _NULL_MAC).upper()
+
+
 def _scan_sysfs_adapters() -> Dict[str, str]:
-    """Énumère les interfaces HCI et leur adresse MAC.
+    """Énumère les interfaces HCI et leur adresse MAC : {nom: MAC ou None}.
 
     Appelée via async_add_executor_job → les appels bloquants sont autorisés.
 
-    Pour chaque interface détectée dans /sys/class/bluetooth/, appelle
-    read_controller_mac qui tente d'abord sysfs puis hciconfig comme fallback.
-    Cela corrige l'affichage « 00:00:00:00:00:00 » lors du premier démarrage,
-    quand le driver Bluetooth n'a pas encore publié l'adresse dans sysfs.
+    Le noyau ne publie pas l'adresse dans sysfs : elle est lue par hciconfig ou
+    par le canal de gestion. Une interface fantôme a l'adresse « 00:00:00:00:00:00 ».
     """
     import os
-    result: Dict[str, str] = {}
+    result: Dict[str, str | None] = {}
     try:
         for name in sorted(os.listdir("/sys/class/bluetooth/")):
             if not name.startswith("hci"):
                 continue
-            address = read_controller_mac(name) or "00:00:00:00:00:00"
-            result[name] = f"{name} ({address})"
+            result[name] = _read_adapter_mac(name)
     except Exception:
         pass
     return result
+
+
+def _is_ghost(mac: str | None) -> bool:
+    """Interface fantôme : adresse nulle (une adresse illisible n'est pas jugée)."""
+    return mac is not None and mac.upper() in ("", _NULL_MAC)
 
 
 def _guess_esphome_bt_mac(hass, entry_id: str) -> str:
@@ -195,11 +216,21 @@ def _list_esphome_services(hass, entry_id: str) -> Dict[str, str]:
     return services
 
 
-async def _list_hci_adapters(hass) -> Dict[str, str]:
-    adapters = await hass.async_add_executor_job(_scan_sysfs_adapters)
-    if not adapters:
-        adapters = {DEFAULT_HCI: f"{DEFAULT_HCI} (00:00:00:00:00:00)"}
-    return adapters
+async def _list_hci_adapters(hass) -> tuple[Dict[str, str], Dict[str, str | None], str]:
+    """Adaptateurs proposés : (libellés, MAC, choix par défaut).
+
+    Le choix par défaut est le premier adaptateur réel : une interface fantôme
+    n'est jamais proposée par défaut.
+    """
+    macs = await hass.async_add_executor_job(_scan_sysfs_adapters)
+    if not macs:
+        macs = {DEFAULT_HCI: None}
+    labels = {
+        name: f"{name} ({mac or '?'})"
+        for name, mac in macs.items()
+    }
+    default = next((name for name, mac in macs.items() if not _is_ghost(mac)), next(iter(macs)))
+    return labels, macs, default
 
 
 # ---------------------------------------------------------------------------
@@ -226,12 +257,16 @@ class OdaceSFSPConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_hci(
         self, user_input: Dict[str, Any] | None = None
     ) -> FlowResult:
-        adapters = await _list_hci_adapters(self.hass)
-        adapters_labels = adapters
+        adapters_labels, adapters_macs, default_hci = await _list_hci_adapters(self.hass)
+        errors: Dict[str, str] = {}
 
         if user_input is not None:
             hci_name = user_input[CONF_HCI]
-            mac = await self.hass.async_add_executor_job(read_controller_mac, hci_name)
+            mac = await self.hass.async_add_executor_job(_read_adapter_mac, hci_name)
+            if _is_ghost(mac):
+                # Interface fantôme : les trames seraient signées avec une MAC nulle
+                errors[CONF_HCI] = "ghost_adapter"
+        if user_input is not None and not errors:
             mac = mac or "00:00:00:00:00:00"
             await self.async_set_unique_id(f"odace_sfsp-{mac}")
             self._abort_if_unique_id_configured()
@@ -251,12 +286,10 @@ class OdaceSFSPConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="hci",
             data_schema=vol.Schema(
                 {
-                    vol.Required(
-                        CONF_HCI,
-                        default=DEFAULT_HCI if DEFAULT_HCI in adapters_labels else next(iter(adapters_labels)),
-                    ): vol.In(adapters_labels),
+                    vol.Required(CONF_HCI, default=default_hci): vol.In(adapters_labels),
                 }
             ),
+            errors=errors,
             description_placeholders={
                 "adapters": ", ".join(adapters_labels.keys()),
             },
@@ -476,11 +509,16 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
             )
 
         else:  # HCI
-            adapters    = await _list_hci_adapters(self.hass)
+            adapters, _macs, default_hci = await _list_hci_adapters(self.hass)
             current_hci = self.entry.data.get(CONF_HCI, DEFAULT_HCI)
+            if current_hci not in adapters or _is_ghost(_macs.get(current_hci)):
+                current_hci = default_hci
             if user_input is not None:
                 hci_name = user_input[CONF_HCI]
-                mac = await self.hass.async_add_executor_job(read_controller_mac, hci_name)
+                mac = await self.hass.async_add_executor_job(_read_adapter_mac, hci_name)
+                if _is_ghost(mac):
+                    errors[CONF_HCI] = "ghost_adapter"
+            if user_input is not None and not errors:
                 # La MAC de signature (CONF_MAC) est celle avec laquelle les modules
                 # ont été associés : elle n'est pas remplacée par celle du nouvel
                 # adaptateur, sinon tous les modules seraient à réassocier. Elle se
@@ -498,6 +536,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
             return self.async_show_form(
                 step_id="network",
                 data_schema=vol.Schema({vol.Required(CONF_HCI, default=current_hci): vol.In(adapters)}),
+                errors=errors,
             )
 
     # ------------------------------------------------------------------
@@ -643,10 +682,14 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
                     if not isinstance(entry, dict):
                         invalid.append(key)
                         continue
-                    uuid  = (entry.get("uuid") or key).strip().lower()
-                    model = entry.get("model", "").strip()
-                    name  = entry.get("name", "").strip()
-                    mac   = entry.get("mac", "").strip()
+                    # Valeur non textuelle (nombre, liste…) : ligne ignorée, pas de plantage
+                    def _text(value: Any) -> str:
+                        return value.strip() if isinstance(value, str) else ""
+
+                    uuid  = (_text(entry.get("uuid")) or _text(key)).lower()
+                    model = _text(entry.get("model"))
+                    name  = _text(entry.get("name"))
+                    mac   = _text(entry.get("mac"))
 
                     if model not in SUPPORTED_MODELS:
                         invalid.append(key)
@@ -726,6 +769,13 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
 
             uuid  = _normalize_uuid(raw_uuid, uuid_fmt) if raw_uuid else ""
             model = user_input.get(CONF_MODEL, "dcl")
+            if selected != "manual":
+                # Module détecté : son modèle est connu par sa trame, il prime sur
+                # le champ « modèle » (pré-rempli seulement quand un seul module est
+                # détecté).
+                detected = next((p["model"] for p in pending if p["uuid"] == selected), None)
+                if detected in SUPPORTED_MODELS:
+                    model = detected
 
             if not uuid or not _is_valid_uuid(uuid, model):
                 errors[CONF_UUID] = "invalid_uuid"
@@ -735,12 +785,15 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
                 name  = user_input.get(CONF_NAME, "").strip()
                 if not name:
                     name = f"Odace SFSP {model} {uuid}"
+                # Binding reçu il y a moins d'une minute : le module est en mode
+                # association, la trame peut partir tout de suite (comme Jeedom).
+                in_pairing_mode = any(p["uuid"] == uuid for p in pending)
                 await coord.async_add_device(
                     {CONF_UUID: uuid, CONF_MAC: user_input.get(CONF_MAC, ""), CONF_MODEL: model, CONF_NAME: name}
                 )
-                # Module « à associer » : la trame d'association part au prochain
-                # appui sur son bouton (ou tout de suite s'il clignote encore).
-                coord.mark_awaiting_pair(uuid)
+                # Module « à associer » : sinon, la trame part au prochain appui
+                # sur son bouton (marque conservée 30 min, même après redémarrage).
+                coord.start_pairing(uuid, send_now=in_pairing_mode)
                 return self.async_create_entry(title="", data={})
 
         default_uuid  = pending[0]["uuid"]  if len(pending) == 1 else ""
@@ -794,6 +847,9 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
 
             if not _is_valid_uuid(new_uuid, user_input[CONF_MODEL]):
                 errors[CONF_UUID] = "invalid_uuid"
+            elif new_uuid != self._editing and new_uuid in coord.devices:
+                # Le nouvel UUID est celui d'un autre module : il serait écrasé
+                errors[CONF_UUID] = "already_exists"
             else:
                 updates = {CONF_NAME: user_input[CONF_NAME], CONF_MODEL: user_input[CONF_MODEL], CONF_MAC: user_input.get(CONF_MAC, "")}
                 if user_input[CONF_MODEL] == MODEL_SCENE:
@@ -930,7 +986,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
             return self.async_abort(reason="no_pairable_module")
         if user_input is not None:
             uuid = user_input["uuid"]
-            coord.mark_awaiting_pair(uuid)
+            coord.start_pairing(uuid, send_now=False)
             return self.async_abort(
                 reason="rebind_armed",
                 description_placeholders={"uuid": uuid, "name": coord.devices[uuid].get("name", uuid)},

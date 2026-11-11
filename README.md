@@ -21,7 +21,7 @@ Cette intégration concerne le portage du plugin Jeedom `beagle` vers Home Assis
 | `switch` | ✅ | [Notice DCL](hardware/notice_DCL.pdf) |
 | `dcl` | ✅ | [Notice DCL](hardware/notice_DCL.pdf) |
 | `generic` | ✅ | [Actionneur générique 10A NLR InOut](hardware/manuel%20SCHS520192.pdf) |
-| `shutter` | — | [Notice volet roulant](hardware/notice_VR.pdf) · [Moteurs compatibles](hardware/liste%20moteurs%20VR%20compatibles-Actionneur%20SE%20ma_j%209juillet2019.pdf) |
+| `shutter` | ✅ | [Notice volet roulant](hardware/notice_VR.pdf) · [Moteurs compatibles](hardware/liste%20moteurs%20VR%20compatibles-Actionneur%20SE%20ma_j%209juillet2019.pdf) |
 | `plug` | — | [Actionneur faux-plafond](hardware/MFR82543-00%203mai19.pdf) |
 | `scene` | — | [Commandes groupées sans fil](hardware/GDE33208-0026Sept19.pdf) |
 
@@ -59,7 +59,7 @@ Lors de la première configuration, l'intégration propose de choisir le protoco
 
 <img src="images/menu-ajout-controleur.png" alt="Menu sélection du contrôleur Bluetooth" width="480">
 
-- **HCI** : contrôleur Bluetooth branché directement sur la machine qui héberge Home Assistant (Raspberry Pi, NUC, etc.) ou passé en USB à une VM (PROXMOX par exemple). Home Assistant détecte automatiquement les adaptateurs disponibles (typiquement `hci0`). C'est le mode le plus simple et le plus fiable.
+- **HCI** : contrôleur Bluetooth branché directement sur la machine qui héberge Home Assistant (Raspberry Pi, NUC, etc.) ou passé en USB à une VM (PROXMOX par exemple). Home Assistant détecte automatiquement les adaptateurs disponibles (typiquement `hci0`) et propose par défaut le premier adaptateur réel. Une interface fantôme, d'adresse `00:00:00:00:00:00`, est refusée. Si le système renumérote l'adaptateur au démarrage (`hci0` / `hci1`), l'intégration le retrouve d'elle-même. C'est le mode le plus simple et le plus fiable.
 
 <p>
   <img src="images/ajout-controleur-hci-1.png" alt="Ajout contrôleur Bluetooth HCI étape 1" width="49%" align="top">
@@ -87,7 +87,9 @@ L'association d'un module Odace SFSP se fait en mode apprentissage :
 2. Dans les 60 s qui suivent, ouvrir le menu **Configurer** et choisir **Ajouter un module**. L'écran liste les modules qui se sont signalés pendant la dernière minute : il faut donc appuyer sur le module **avant** de l'ouvrir. Si la liste est vide, fermer l'écran, appuyer à nouveau sur le module et rouvrir.
 3. Sélectionner le module détecté, qui apparaît avec son UUID et son type. Saisir un nom, vérifier le type (`switch`, `dcl`, `generic`, etc.) et valider.
 
-Pour les modules commandables (`dcl`, `generic`, `shutter`, `plug`), la trame d'association est envoyée automatiquement tant que le module clignote encore. Si le délai est dépassé, appuyer à nouveau sur le module : la trame part à l'appui, pendant les 30 minutes qui suivent l'ajout.
+Pour les modules commandables (`dcl`, `generic`, `shutter`, `plug`), la trame d'association est envoyée dès la validation, comme avec Jeedom, quand le module a été choisi dans la liste des modules détectés. Son type est alors repris automatiquement. Si le délai est dépassé, appuyer à nouveau sur le module : la trame part à l'appui, pendant les 30 minutes qui suivent l'ajout, même après un redémarrage de Home Assistant.
+
+Chaque étape apparaît dans les journaux sous la forme `Association de <uuid> : …` : appui reçu, trame envoyée, réponse du module. Un avertissement signale un module qui ne répond pas.
 
 Un module peut aussi être ajouté sans mode apprentissage, en choisissant **Saisir manuellement** et en renseignant son UUID (format logs/Jeedom, ou format étiquette du module).
 
@@ -156,7 +158,7 @@ Permet de consulter ou modifier les deux éléments clés hérités de Jeedom :
 Le même écran propose, pour un contrôleur Bluetooth local, la **méthode d'émission** :
 
 - **hcitool** (par défaut) : la méthode d'origine, héritée du plugin Jeedom. Les commandes sont envoyées directement à l'adaptateur.
-- **Noyau Linux** (expérimentale) : les trames sont confiées au noyau, sans `hcitool` et sans interrompre l'écoute Bluetooth de Home Assistant. En cas d'échec, l'intégration se replie sur `hcitool`.
+- **Noyau Linux** (expérimentale) : les commandes sont confiées au noyau, sans interrompre l'écoute Bluetooth de Home Assistant. En cas d'échec, l'intégration se replie sur `hcitool`. Les trames d'association, elles, partent toujours par `hcitool` : le noyau les émet avec une adresse aléatoire, que le module refuse pour s'associer.
 
 Ce choix n'existe pas en mode ESPHome, qui n'est pas concerné. Les retours sur la méthode Noyau Linux sont les bienvenus : elle a vocation à devenir la méthode par défaut.
 

@@ -9,8 +9,12 @@ Ce qui a été vérifié sur du matériel réel (DCL, octobre 2026) :
   (LEAdvertisingManager1) les place après les données fabricant et ne laisse pas
   choisir : elle ne peut pas servir. Le canal de gestion, lui, accepte les
   31 octets tels quels ;
-- le module accepte une annonce non connectable émise avec une adresse
-  aléatoire, ce que le noyau impose pour ce type d'annonce ;
+- pour une commande, le module accepte une annonce non connectable émise avec
+  une adresse aléatoire, ce que le noyau impose pour ce type d'annonce ;
+- pour l'association, en revanche, il ne répond pas à une trame émise avec une
+  adresse aléatoire (constaté en novembre 2026) : les trames d'association
+  partent par hcitool, avec l'adresse réelle de l'adaptateur (voir
+  ``OdaceSFSPCoordinator.async_send_pair``) ;
 - le noyau ne coupe pas le scan pendant l'émission, contrairement à la séquence
   hcitool.
 
@@ -177,8 +181,11 @@ _MGMT_OP_ADD_ADVERTISING = 0x003E
 _MGMT_OP_REMOVE_ADVERTISING = 0x003F
 _MGMT_OP_ADD_EXT_ADV_PARAMS = 0x0054
 _MGMT_OP_ADD_EXT_ADV_DATA = 0x0055
+_MGMT_OP_READ_INDEX_LIST = 0x0003
 _MGMT_OP_READ_INFO = 0x0004
+_MGMT_INDEX_NONE = 0xFFFF
 _MGMT_OP_SET_POWERED = 0x0005
+_MGMT_ADV_FLAG_CONNECTABLE = 1 << 0
 _MGMT_ADV_PARAM_TIMEOUT = 1 << 13
 _MGMT_ADV_PARAM_INTERVALS = 1 << 14
 _MGMT_SETTING_POWERED = 1 << 0
@@ -276,20 +283,60 @@ def _mgmt_command_sync(opcode: int, index: int, params: bytes = b"", timeout: fl
         sock.close()
 
 
+def controller_info(hci_index: int) -> Dict[str, Any] | None:
+    """Adresse et état d'alimentation d'un contrôleur (synchrone).
+
+    Retourne ``{}`` si le noyau ne connaît pas ce contrôleur ou le déclare non
+    configuré (cas d'une interface fantôme sans adresse valide), et None si le
+    canal de gestion est inutilisable.
+    """
+    try:
+        status, data = _mgmt_command_sync(_MGMT_OP_READ_INFO, hci_index)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("mgmt : lecture de hci%d impossible : %s", hci_index, err)
+        return None
+    if status != 0:
+        return {}
+    return parse_controller_info(data)
+
+
 def controller_is_powered(hci_index: int) -> bool | None:
     """Le contrôleur existe-t-il et est-il allumé ? (synchrone)
 
     Retourne None si le canal de gestion est inutilisable : l'appelant peut
     alors se rabattre sur hcitool.
     """
-    try:
-        status, data = _mgmt_command_sync(_MGMT_OP_READ_INFO, hci_index)
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("mgmt : lecture de l'état de hci%d impossible : %s", hci_index, err)
+    info = controller_info(hci_index)
+    if info is None:
         return None
-    if status != 0:
-        return False  # index inconnu : l'interface n'existe pas (ou plus)
-    return bool(parse_controller_info(data).get("powered"))
+    return bool(info.get("powered"))
+
+
+def list_controllers() -> list[Dict[str, Any]] | None:
+    """Liste les contrôleurs configurés connus du noyau (synchrone).
+
+    Chaque entrée : ``{"name": "hci1", "index": 1, "address": "…", "powered": True}``.
+    Un contrôleur non configuré (interface fantôme, adresse nulle) n'y figure pas.
+    Retourne None si le canal de gestion est inutilisable.
+    """
+    try:
+        status, data = _mgmt_command_sync(_MGMT_OP_READ_INDEX_LIST, _MGMT_INDEX_NONE)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("mgmt : liste des contrôleurs impossible : %s", err)
+        return None
+    if status != 0 or len(data) < 2:
+        return None
+    count = int.from_bytes(data[0:2], "little")
+    controllers = []
+    for i in range(count):
+        index = int.from_bytes(data[2 + 2 * i : 4 + 2 * i], "little")
+        info = controller_info(index)
+        if info is None:
+            return None
+        if not info:
+            continue
+        controllers.append({"name": f"hci{index}", "index": index, **info})
+    return controllers
 
 
 def controller_power_on(hci_index: int) -> str:
@@ -307,27 +354,35 @@ def controller_power_on(hci_index: int) -> str:
 
 async def async_send_mgmt(
     hci_index: int, payload: str, *, duration: float = 0.5, interval_ms: int = 100,
+    connectable: bool = False,
 ) -> bool:
     """Diffuse la trame via le canal de gestion. Retourne True si elle a été émise."""
-    report = await async_send_mgmt_report(hci_index, payload, duration=duration, interval_ms=interval_ms)
+    report = await async_send_mgmt_report(
+        hci_index, payload, duration=duration, interval_ms=interval_ms, connectable=connectable,
+    )
     return report["success"]
 
 
 async def async_send_mgmt_report(
     hci_index: int, payload: str, *, duration: float = 0.5, interval_ms: int = 100,
+    connectable: bool = False,
 ) -> Dict[str, Any]:
     """Diffuse la trame exacte via le canal de gestion et retourne un compte rendu.
 
-    L'annonce est non connectable : le noyau l'émet avec une adresse aléatoire,
-    ce que les modules acceptent. Ne lève pas d'exception : l'erreur éventuelle
-    est rapportée dans ``error``.
+    Par défaut l'annonce est non connectable : le noyau l'émet avec une adresse
+    aléatoire, ce que les modules acceptent pour les commandes, mais pas pour
+    l'association. ``connectable`` (diagnostic) émet avec l'adresse publique de
+    l'adaptateur. Ne lève pas d'exception : l'erreur éventuelle est rapportée
+    dans ``error``.
     """
     frame = bytes.fromhex(payload.replace(" ", ""))
     report: Dict[str, Any] = {
         "duration": duration, "interval_ms": interval_ms,
-        "data": frame.hex(), "success": False, "steps": {},
+        "data": frame.hex(), "success": False, "steps": {}, "connectable": connectable,
     }
-    flags = 0  # ni connectable, ni flags gérés par le noyau : la trame est émise telle quelle
+    # Ni flags gérés par le noyau : la trame est émise telle quelle. Connectable
+    # (bit 0) : annonce émise avec l'adresse publique de l'adaptateur.
+    flags = _MGMT_ADV_FLAG_CONNECTABLE if connectable else 0
     sock = None
     instance = None
     try:

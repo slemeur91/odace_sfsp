@@ -28,6 +28,7 @@ from .const import (
     HCI_METHOD_HCITOOL,
     HCI_METHODS,
     MODEL_SCENE,
+    PAIRABLE_MODELS,
     SEND_MODE_HCI,
     SUPPORTED_MODELS,
 )
@@ -106,8 +107,10 @@ _SERVICE_SCHEMAS = {
     "test_send": vol.Schema(
         {
             vol.Required("uuid"): _UUID,
-            vol.Optional("ac", default="on"): vol.In(list(AC)),
+            # « pair » : une trame d'association seule, avec la réponse du module
+            vol.Optional("ac", default="on"): vol.In([*AC, "pair"]),
             vol.Optional("method"): vol.In(list(HCI_METHODS)),
+            vol.Optional("connectable", default=False): cv.boolean,
             vol.Optional("duration", default=0.5): vol.All(vol.Coerce(float), vol.Range(min=0.2, max=10)),
             vol.Optional("interval_ms", default=100): vol.All(vol.Coerce(int), vol.Range(min=20, max=2000)),
         }
@@ -152,7 +155,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(
                 "Odace SFSP : UUID de 6 caractères hexadécimaux attendu (8 pour une scène)"
             )
-        await _coordinator_for(hass, uuid).async_add_device(
+        coord = _coordinator_for(hass, uuid)
+        # Comme le menu « Ajouter un module » : association immédiate si le module
+        # vient d'émettre un binding, sinon au prochain appui sur son bouton.
+        in_pairing_mode = any(p["uuid"] == uuid for p in coord.get_pending_uuids())
+        await coord.async_add_device(
             {
                 "uuid": uuid,
                 "mac": call.data["mac"],
@@ -160,13 +167,23 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 "name": call.data.get("name") or f"Odace SFSP {model} {uuid}",
             }
         )
+        coord.start_pairing(uuid, send_now=in_pairing_mode)
 
     async def _svc_remove_device(call: ServiceCall) -> None:
         await _coordinator_for(hass, call.data["uuid"]).async_remove_device(call.data["uuid"])
 
     async def _svc_bind_device(call: ServiceCall) -> None:
         """Envoie la trame de pairing pour un périphérique déjà connu."""
-        if not await _coordinator_for(hass, call.data["uuid"]).async_send_pair(call.data["uuid"]):
+        coord = _coordinator_for(hass, call.data["uuid"])
+        device = coord.devices.get(call.data["uuid"])
+        if device is None:
+            raise HomeAssistantError(f"Odace SFSP : module {call.data['uuid']} inconnu")
+        if device.get("model") not in PAIRABLE_MODELS:
+            raise HomeAssistantError(
+                f"Odace SFSP : le module {call.data['uuid']} ({device.get('model')})"
+                " ne s'associe pas au contrôleur"
+            )
+        if not await coord.async_send_pair(call.data["uuid"]):
             raise HomeAssistantError(
                 f"Odace SFSP : la trame d'association n'a pas pu être envoyée au module"
                 f" {call.data['uuid']} (voir les journaux)"
@@ -176,7 +193,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         """Diagnostic — envoie une commande et retourne la trace de l'émission."""
         report = await _coordinator_for(hass, call.data["uuid"]).async_test_send(
             call.data["uuid"], call.data["ac"], call.data.get("method"),
-            call.data["duration"], call.data["interval_ms"],
+            call.data["duration"], call.data["interval_ms"], call.data["connectable"],
         )
         _LOGGER.info("Odace SFSP test d'émission : %s", report)
         return report if call.return_response else None

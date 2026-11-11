@@ -72,12 +72,16 @@ test_send:
       default: "on"
       selector:
         select:
-          options: ["on", "off", "toggle", "up", "down", "stop"]
+          options: ["on", "off", "toggle", "up", "down", "stop", "pair"]
     method:
       required: false
       selector:
         select:
           options: [hcitool, mgmt]
+    connectable:
+      required: false
+      default: false
+      selector: { boolean: {} }
     duration:
       required: false
       default: 0.5

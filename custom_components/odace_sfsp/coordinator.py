@@ -41,9 +41,11 @@ from .sender import (
     async_send_mqtt,
     craft_payload,
     hci_index_from_name,
+    read_controller_mac,
 )
 from .const import (
     CONF_ADAPTER_MAC,
+    CONF_AWAITING_PAIR,
     CONF_DEVICES,
     CONF_ESPHOME_ENTRY_ID,
     CONF_ESPHOME_SERVICE,
@@ -87,6 +89,8 @@ _AWAITING_PAIR_TTL = 30 * 60.0
 # Une réponse d'association (codes 10 à 13) n'est attribuée à ce contrôleur que
 # si elle suit de près une trame pair qu'il a lui-même envoyée.
 _PAIR_REPLY_WINDOW = 30.0
+# Délai après lequel l'absence de réponse à une trame d'association est signalée
+_PAIR_NO_REPLY_DELAY = 5.0
 
 # Résultats possibles d'un désappairage (voir start_unpair)
 UNPAIR_UNPAIRED    = "unpaired"     # code 13 reçu, module supprimé
@@ -178,8 +182,16 @@ class OdaceSFSPCoordinator:
         self._unpair_confirm_timeout: float = 15.0
         # Dernière tentative de rallumage de l'interface HCI (voir _power_on_hci)
         self._last_power_on_attempt: float = 0.0
-        # Modules « à associer » : UUID → échéance (voir _AWAITING_PAIR_TTL)
-        self._awaiting_pair: Dict[str, float] = {}
+        # Modules « à associer » : UUID → échéance (voir _AWAITING_PAIR_TTL).
+        # Conservés dans la configuration : un redémarrage ne les perd pas.
+        now = time.time()
+        self._awaiting_pair: Dict[str, float] = {
+            uid: float(expires)
+            for uid, expires in entry.data.get(CONF_AWAITING_PAIR, {}).items()
+            if uid in self.devices and float(expires) > now
+        }
+        # Dernière réponse d'un module à une trame d'association : UUID → (horodatage, état)
+        self._last_pair_reply: Dict[str, tuple[float, str]] = {}
         # Horodatage du dernier envoi de trame pair par UUID (anti-tempête re-pairing)
         self._last_pair_sent: Dict[str, float] = {}
         # Recherche de scènes en cours : UUID du module interrogé → échéance.
@@ -269,53 +281,119 @@ class OdaceSFSPCoordinator:
             )
 
     def _find_real_hci(self) -> tuple[str | None, str]:
-        """Test réel de l'interface HCI via hcitool (synchrone, executor).
+        """Test réel des interfaces HCI (synchrone, executor).
 
-        Contrairement à la lecture sysfs seule, cette méthode détecte les interfaces
-        qui ont une MAC valide en sysfs mais dont la radio est DOWN (Network is down).
-        C'est le cas typique du dongle USB qui s'enregistre sur hci1 mais crée aussi
-        une entrée hci0 fantôme avec la même MAC.
+        Une interface peut exister sans fonctionner : interface fantôme sans adresse
+        valide, ou radio éteinte (Network is down). C'est le cas typique du dongle
+        USB qui s'enregistre sur hci1 en laissant une entrée hci0 fantôme. Le test
+        passe par le canal de gestion du noyau (méthode « noyau ») ou par hcitool.
 
         Retourne ``(nom, mac)`` :
         - l'interface configurée si elle répond ;
         - sinon une interface opérationnelle de remplacement ;
+        - sinon une interface éteinte, mais réelle, qui a pu être rallumée ;
         - ``(None, "")`` si aucune interface ne répond.
         """
-        import glob  # noqa: PLC0415
-
-        _is_hci_operational = self._interface_operational
-
-        def _sysfs_mac(name: str) -> str:
-            try:
-                with open(f"/sys/class/bluetooth/{name}/address") as fh:
-                    mac = fh.read().strip().upper()
-            except OSError:
-                return ""
-            return "" if mac == _NULL_MAC else mac
-
         # 1. Tester l'interface configurée
-        if _is_hci_operational(self.hci_name):
-            return self.hci_name, _sysfs_mac(self.hci_name)
+        if self._interface_operational(self.hci_name):
+            return self.hci_name, self._interface_address(self.hci_name)
 
         # 2. L'interface configurée ne répond pas → chercher une alternative.
         # MAC de référence : celle de l'adaptateur physique si elle est connue,
         # sinon la MAC de signature (identique sur une installation sans migration).
         wanted = (self.adapter_mac or self.dongle_mac or "").upper()
         fallback: tuple[str | None, str] = (None, "")
-
-        for path in sorted(glob.glob("/sys/class/bluetooth/hci*/address")):
-            hci_name = path.split("/")[-2]
+        for hci_name, mac in self._list_operational_interfaces():
             if hci_name == self.hci_name:
                 continue  # Déjà testé
-            mac = _sysfs_mac(hci_name)
-            if not mac or not _is_hci_operational(hci_name):
-                continue
             if wanted not in ("", _NULL_MAC) and mac == wanted:
                 return hci_name, mac  # Même adaptateur physique → prioritaire
             if fallback[0] is None:
                 fallback = (hci_name, mac)
+        if fallback[0] is not None:
+            return fallback
 
-        return fallback
+        # 3. Aucune interface ne répond : un adaptateur réel (adresse valide) est
+        # peut-être simplement éteint. Le rallumer, l'adaptateur connu en premier.
+        down = self._list_powered_off_interfaces()
+        down.sort(key=lambda item: item[1] != wanted)
+        for hci_name, mac in down:
+            _LOGGER.warning("Odace SFSP — %s (%s) est éteinte → tentative de rallumage", hci_name, mac)
+            error = self._interface_power_on(hci_name)
+            if error:
+                _LOGGER.error("Odace SFSP — impossible de rallumer %s : %s", hci_name, error)
+                continue
+            time.sleep(1.0)  # laisse le contrôleur terminer son initialisation
+            if self._interface_operational(hci_name):
+                return hci_name, mac
+        return None, ""
+
+    def _list_powered_off_interfaces(self) -> list[tuple[str, str]]:
+        """Interfaces éteintes mais dotées d'une adresse valide (synchrone, executor).
+
+        Une interface fantôme (adresse nulle) n'y figure jamais : elle ne peut pas
+        être rallumée utilement.
+        """
+        if self.hci_method == HCI_METHOD_MGMT:
+            from .mgmt import list_controllers  # noqa: PLC0415
+            controllers = list_controllers()
+            if controllers is not None:
+                return [
+                    (ctrl["name"], ctrl["address"].upper())
+                    for ctrl in sorted(controllers, key=lambda ctrl: ctrl["index"])
+                    if not ctrl.get("powered") and ctrl.get("address", _NULL_MAC) != _NULL_MAC
+                ]
+        import os  # noqa: PLC0415
+        try:
+            names = sorted(n for n in os.listdir("/sys/class/bluetooth") if n.startswith("hci"))
+        except OSError:
+            return []
+        result = []
+        for name in names:
+            mac = (read_controller_mac(name) or "").upper()
+            if mac and mac != _NULL_MAC and not _hci_is_operational(name):
+                result.append((name, mac))
+        return result
+
+    def _list_operational_interfaces(self) -> list[tuple[str, str]]:
+        """Interfaces qui répondent, avec leur MAC (synchrone, executor).
+
+        Le noyau ne publie pas l'adresse des adaptateurs dans sysfs :
+        - méthode « noyau » : liste et état lus par le canal de gestion du noyau ;
+        - méthode hcitool, ou canal de gestion inutilisable : dossiers
+          ``/sys/class/bluetooth/hci*``, MAC lue par hciconfig, test par hcitool.
+        Les interfaces sans adresse valide (fantômes) sont écartées.
+        """
+        if self.hci_method == HCI_METHOD_MGMT:
+            from .mgmt import list_controllers  # noqa: PLC0415
+            controllers = list_controllers()
+            if controllers is not None:
+                return [
+                    (ctrl["name"], ctrl["address"].upper())
+                    for ctrl in sorted(controllers, key=lambda ctrl: ctrl["index"])
+                    if ctrl.get("powered") and ctrl.get("address", _NULL_MAC) != _NULL_MAC
+                ]
+        import os  # noqa: PLC0415
+        try:
+            names = sorted(n for n in os.listdir("/sys/class/bluetooth") if n.startswith("hci"))
+        except OSError:
+            return []
+        result = []
+        for name in names:
+            mac = (read_controller_mac(name) or "").upper()
+            if mac and mac != _NULL_MAC and _hci_is_operational(name):
+                result.append((name, mac))
+        return result
+
+    def _interface_address(self, name: str) -> str:
+        """MAC physique d'une interface, ``""`` si inconnue (synchrone, executor)."""
+        if self.hci_method == HCI_METHOD_MGMT:
+            from .mgmt import controller_info  # noqa: PLC0415
+            info = controller_info(hci_index_from_name(name))
+            if info:
+                return info.get("address", "").upper()
+        mac = (read_controller_mac(name) or "").upper()
+        return "" if mac == _NULL_MAC else mac
 
     async def async_stop(self) -> None:
         if self._unsub_bt is not None:
@@ -371,9 +449,10 @@ class OdaceSFSPCoordinator:
                     if not self.is_awaiting_pair(uuid):
                         # Module considéré comme associé : ne rien envoyer, la trame
                         # pair le désassocierait.
-                        _LOGGER.debug(
-                            "Binding de %s ignoré : module déjà associé"
-                            " (« Réassocier un module » pour forcer)", uuid,
+                        _LOGGER.info(
+                            "Association de %s : appui sur le bouton reçu mais module déjà"
+                            " associé, rien n'est envoyé (« Réassocier un module » pour forcer)",
+                            uuid,
                         )
                     else:
                         # Debounce : évite d'envoyer plusieurs trames pair si plusieurs
@@ -381,7 +460,10 @@ class OdaceSFSPCoordinator:
                         _now = time.time()
                         if _now - self._last_pair_sent.get(uuid, 0.0) > 5.0:
                             self._last_pair_sent[uuid] = _now
-                            _LOGGER.info("Module %s à associer : binding reçu → envoi pair", uuid)
+                            _LOGGER.info(
+                                "Association de %s : appui sur le bouton reçu → envoi de la"
+                                " trame d'association", uuid,
+                            )
                             self.hass.async_create_task(self.async_send_pair(uuid))
                         else:
                             _LOGGER.debug("Binding %s ignoré (debounce 5s)", uuid)
@@ -405,6 +487,7 @@ class OdaceSFSPCoordinator:
 
         # Suivi du désappariage en attente de confirmation
         if uuid in self._pending_unpair_confirm and paired_state in ("unpaired", "paired", "ok"):
+            self._last_pair_reply[uuid] = (time.time(), paired_state)
             self._pending_unpair_confirm.discard(uuid)
             if paired_state == "unpaired":
                 # Code 13 : module bien désappairé → suppression, rien d'autre n'est attendu
@@ -461,6 +544,42 @@ class OdaceSFSPCoordinator:
         if device is None or device.get("model") not in PAIRABLE_MODELS:
             return False
         self._awaiting_pair[uuid] = time.time() + _AWAITING_PAIR_TTL
+        self.hass.async_create_task(self._async_persist())
+        return True
+
+    @callback
+    def start_pairing(self, uuid: str, send_now: bool) -> bool:
+        """Démarre l'association d'un module ajouté ou à réassocier.
+
+        Le module est marqué « à associer » : le prochain appui sur son bouton
+        déclenche la trame d'association. ``send_now`` : le module vient d'émettre
+        un binding (il est en mode association), la trame part aussitôt, comme le
+        fait Jeedom après la création d'un module. Retourne False si le module ne
+        s'associe pas (inconnu ou modèle non commandable).
+        """
+        uuid = uuid.lower()
+        if not self.mark_awaiting_pair(uuid):
+            return False
+        if send_now:
+            _LOGGER.info(
+                "Association de %s : module en mode association → envoi immédiat de la"
+                " trame d'association", uuid,
+            )
+            self._pending_bindings.pop(uuid, None)
+            # Un binding reçu pendant l'envoi ne doit pas déclencher une seconde trame
+            # (elle désassocierait le module) : même anti-rebond que pour un appui.
+            self._last_pair_sent[uuid] = time.time()
+
+            async def _send_later() -> None:
+                await asyncio.sleep(1.0)
+                await self.async_send_pair(uuid)
+
+            self.hass.async_create_task(_send_later())
+        else:
+            _LOGGER.info(
+                "Association de %s : en attente d'un appui sur le bouton du module"
+                " (%d min)", uuid, int(_AWAITING_PAIR_TTL // 60),
+            )
         return True
 
     def is_awaiting_pair(self, uuid: str) -> bool:
@@ -475,7 +594,8 @@ class OdaceSFSPCoordinator:
     @callback
     def _clear_awaiting_pair(self, uuid: str) -> None:
         """Le module est associé : retirer la marque et l'alerte éventuelle."""
-        self._awaiting_pair.pop(uuid, None)
+        if self._awaiting_pair.pop(uuid, None) is not None:
+            self.hass.async_create_task(self._async_persist())
         ir.async_delete_issue(self.hass, DOMAIN, f"module_unpaired_{uuid}")
 
     @callback
@@ -483,8 +603,9 @@ class OdaceSFSPCoordinator:
         """Traite la réponse d'un module à une trame pair (hors désappairage)."""
         if time.time() - self._last_pair_sent.get(uuid, 0.0) > _PAIR_REPLY_WINDOW:
             return  # réponse à un autre contrôleur : ne nous concerne pas
+        self._last_pair_reply[uuid] = (time.time(), paired_state)
         if paired_state in ("paired", "ok"):
-            _LOGGER.info("Odace SFSP — module %s associé (%s)", uuid, paired_state)
+            _LOGGER.info("Association de %s : réussie, le module a répondu « associé »", uuid)
             self._clear_awaiting_pair(uuid)
         elif paired_state == "unpaired":
             # La trame pair a désassocié un module qui l'était déjà. Il reste « à
@@ -602,14 +723,26 @@ class OdaceSFSPCoordinator:
         # les modifications suivantes seraient faites « en place » et HA, ne voyant
         # aucune différence, ne les écrirait pas sur disque.
         devices = {uid: dict(dev) for uid, dev in self.devices.items()}
-        new_data = {**self.entry.data, CONF_DEVICES: devices}
+        now = time.time()
+        awaiting = {
+            uid: expires for uid, expires in self._awaiting_pair.items()
+            if uid in self.devices and expires > now
+        }
+        new_data = {**self.entry.data, CONF_DEVICES: devices, CONF_AWAITING_PAIR: awaiting}
+        if new_data == dict(self.entry.data):
+            return
         self.hass.config_entries.async_update_entry(self.entry, data=new_data)
 
     # ------------------------------------------------------------------
     # Send — aiguillage HCI ou ESP32/MQTT
     # ------------------------------------------------------------------
-    async def _dispatch_send(self, payload: str) -> bool:
-        """Envoie le payload via le mode configuré. Retourne False si l'envoi a échoué."""
+    async def _dispatch_send(self, payload: str, method: str | None = None) -> bool:
+        """Envoie le payload via le mode configuré. Retourne False si l'envoi a échoué.
+
+        ``method`` (contrôleur local) impose la méthode d'émission au lieu de celle
+        configurée : les trames d'association partent toujours par hcitool.
+        """
+        method = method or self.hci_method
         if not payload:
             return False
         if self.send_mode == SEND_MODE_MQTT:
@@ -630,7 +763,7 @@ class OdaceSFSPCoordinator:
                 self.hci_name,
             )
             await self._resolve_hci_by_mac()
-        if await hci_send(self.hci_index, payload, self.hci_method):
+        if await hci_send(self.hci_index, payload, method):
             return True
         # Échec d'émission : l'interface peut exister dans sysfs tout en étant DOWN
         # (« Network is down »), par exemple quand l'adaptateur a été renuméroté et
@@ -639,10 +772,10 @@ class OdaceSFSPCoordinator:
         previous = self.hci_name
         await self._resolve_hci_by_mac()
         if self.hci_name != previous:
-            return await hci_send(self.hci_index, payload, self.hci_method)
+            return await hci_send(self.hci_index, payload, method)
         # Aucune autre interface : si la nôtre est éteinte, tenter de la rallumer.
         if await self.hass.async_add_executor_job(self._power_on_hci):
-            return await hci_send(self.hci_index, payload, self.hci_method)
+            return await hci_send(self.hci_index, payload, method)
         return False
 
     def _interface_operational(self, name: str) -> bool:
@@ -742,6 +875,7 @@ class OdaceSFSPCoordinator:
 
     async def async_test_send(
         self, uuid: str, ac: str, method: str | None, duration: float, interval_ms: int,
+        connectable: bool = False,
     ) -> Dict[str, Any]:
         """Diagnostic — envoie une commande et retourne ce qui a été émis.
 
@@ -750,6 +884,12 @@ class OdaceSFSPCoordinator:
         défaut celui configuré). Le compte rendu contient la trace HCI : les
         commandes réellement passées à l'adaptateur. L'état de l'entité n'est pas
         modifié : c'est l'annonce du module qui le mettra à jour.
+
+        ``ac == "pair"`` envoie une seule trame d'association, par la méthode
+        demandée et sans les étapes automatiques (marque, appui sur le bouton),
+        puis attend la réponse du module : ``pair_reply`` vaut ``paired``,
+        ``unpaired``, ``denied`` ou ``no_answer``. Le module doit être en mode
+        association. ``connectable`` (méthode mgmt) émet avec l'adresse publique.
         """
         from .mgmt import HciTrace, async_send_mgmt_report  # noqa: PLC0415
         from .sender import _get_hci_lock  # noqa: PLC0415
@@ -766,12 +906,25 @@ class OdaceSFSPCoordinator:
         device_for_payload: Dict[str, Any] = {"uuid": device["uuid"].upper(), "model": device["model"]}
         if device.get("type"):
             device_for_payload["type"] = device["type"]
-        payload = craft_payload(
-            device_for_payload, "advertisement", self.jeedom_key, self.dongle_mac, {"ac": ac},
-        )
+        is_pair = ac == "pair"
+        if is_pair:
+            if device["model"] not in PAIRABLE_MODELS:
+                raise HomeAssistantError(f"Odace SFSP : le module {uuid} ne s'associe pas")
+            payload = craft_payload(
+                {"uuid": device["uuid"].upper(), "model": device["model"]},
+                "pair", self.jeedom_key, self.dongle_mac,
+            )
+        else:
+            payload = craft_payload(
+                device_for_payload, "advertisement", self.jeedom_key, self.dongle_mac, {"ac": ac},
+            )
         if not payload:
             raise HomeAssistantError("Odace SFSP : trame impossible à construire (voir les journaux)")
         forget_dedupe(uuid)  # la réponse du module doit remonter même si l'état est inchangé
+        sent_at = time.time()
+        if is_pair:
+            # Fenêtre de réponse ouverte : la réponse du module sera prise en compte
+            self._last_pair_sent[uuid] = sent_at
 
         trace = HciTrace(self.hci_index)
         trace.start()
@@ -784,6 +937,7 @@ class OdaceSFSPCoordinator:
                 async with _get_hci_lock(self.hci_index):
                     report = await async_send_mgmt_report(
                         self.hci_index, payload, duration=duration, interval_ms=interval_ms,
+                        connectable=connectable,
                     )
             await asyncio.sleep(0.2)  # laisse arriver les dernières commandes (arrêt de l'annonce)
         finally:
@@ -792,6 +946,21 @@ class OdaceSFSPCoordinator:
             "adapter": self.hci_name, "method": method, "configured_method": self.hci_method,
             "uuid": uuid, "ac": ac, "payload": payload, "hci_trace": hci_trace,
         })
+        if is_pair:
+            report["pair_reply"] = "no_answer"
+            if report.get("success"):
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    reply_at, state = self._last_pair_reply.get(uuid, (0.0, ""))
+                    if reply_at >= sent_at:
+                        report["pair_reply"] = "paired" if state == "ok" else state
+                        break
+                    await asyncio.sleep(0.1)
+            _LOGGER.info(
+                "Test d'association de %s [%s%s] : réponse du module = %s", uuid, method,
+                ", connectable" if connectable and method != HCI_METHOD_HCITOOL else "",
+                report["pair_reply"],
+            )
         return report
 
     async def async_send_pair(self, uuid: str) -> bool:
@@ -814,14 +983,52 @@ class OdaceSFSPCoordinator:
         if not payload:
             _LOGGER.error("async_send_pair: payload vide pour uuid=%s", uuid)
             return False
-        self._last_pair_sent[uuid] = time.time()
+        # Méthode « noyau » : la trame d'association part quand même par hcitool.
+        # Le noyau émet avec une adresse aléatoire, que le module accepte pour une
+        # commande mais pas pour s'associer (constaté : aucune réponse par le noyau,
+        # « associé » immédiat par hcitool avec la même trame).
+        method = HCI_METHOD_HCITOOL if self.send_mode == SEND_MODE_HCI else None
+        sent_at = time.time()
+        self._last_pair_sent[uuid] = sent_at
         # La réponse du module (codes 12/13) ne doit pas être écartée comme doublon
         forget_dedupe(uuid)
-        if not await self._dispatch_send(payload):
-            _LOGGER.error("Odace SFSP PAIR [%s] : échec de l'envoi → uuid=%s", self.send_mode, uuid)
+        sent = await self._dispatch_send(payload, method)
+        if not sent and self.send_mode == SEND_MODE_HCI and self.hci_method == HCI_METHOD_MGMT:
+            # hcitool indisponible : dernier recours par le noyau, en annonce
+            # connectable, pour émettre avec l'adresse réelle de l'adaptateur.
+            _LOGGER.warning(
+                "Association de %s : hcitool indisponible, essai par le noyau avec"
+                " l'adresse réelle de l'adaptateur (non vérifié sur matériel)", uuid,
+            )
+            from .mgmt import async_send_mgmt  # noqa: PLC0415
+            from .sender import _get_hci_lock  # noqa: PLC0415
+            async with _get_hci_lock(self.hci_index):
+                sent = await async_send_mgmt(self.hci_index, payload, connectable=True)
+            method = "mgmt connectable" if sent else method
+        if not sent:
+            _LOGGER.error("Association de %s : échec de l'envoi de la trame d'association", uuid)
             return False
-        _LOGGER.info("Odace SFSP PAIR [%s] envoyé → uuid=%s", self.send_mode, uuid)
+        _LOGGER.info(
+            "Association de %s : trame d'association envoyée [%s%s], attente de la réponse du module",
+            uuid, self.send_mode, f"/{method}" if method else "",
+        )
+        if uuid not in self._pending_unpair_confirm:
+            self.hass.async_create_task(self._async_warn_no_pair_reply(uuid, sent_at))
         return True
+
+    async def _async_warn_no_pair_reply(self, uuid: str, sent_at: float) -> None:
+        """Signale dans les journaux un module qui n'a pas répondu à la trame d'association."""
+        await asyncio.sleep(_PAIR_NO_REPLY_DELAY)
+        if self._last_pair_reply.get(uuid, (0.0, ""))[0] >= sent_at:
+            return
+        if self._last_pair_sent.get(uuid, 0.0) > sent_at:
+            return  # une autre trame est partie entre-temps : c'est elle qui compte
+        _LOGGER.warning(
+            "Association de %s : aucune réponse du module après %.0f s. Vérifier qu'il est"
+            " en mode association (voyant clignotant) puis appuyer à nouveau sur son bouton"
+            " : la trame repartira tant qu'il est marqué « à associer ».",
+            uuid, _PAIR_NO_REPLY_DELAY,
+        )
 
     def start_unpair(
         self, uuid: str, press_timeout: float = 60.0, confirm_timeout: float = 15.0

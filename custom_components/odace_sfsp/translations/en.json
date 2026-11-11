@@ -48,7 +48,8 @@
     "error": {
       "invalid_mac": "Invalid MAC address — expected format: AA:BB:CC:DD:EE:FF",
       "invalid_service": "Invalid service name — enter the service declared in the ESPHome firmware (e.g. odace_send)",
-      "invalid_uuid": "Invalid UUID — 6 hex characters required (e.g. 9c0300), 8 for a scene. Check that the bytes are not reversed."
+      "invalid_uuid": "Invalid UUID — 6 hex characters required (e.g. 9c0300), 8 for a scene. Check that the bytes are not reversed.",
+      "ghost_adapter": "This interface is a ghost (address 00:00:00:00:00:00): it cannot transmit. Choose the interface that carries the adapter's address."
     }
   },
   "options": {
@@ -172,7 +173,8 @@
       "invalid_mac": "Invalid MAC address — expected format: AA:BB:CC:DD:EE:FF",
       "invalid_service": "Invalid service name — enter the service declared in the ESPHome firmware (e.g. odace_send)",
       "invalid_uuid": "Invalid UUID — 6 hex characters required (e.g. 9c0300), 8 for a scene. Check that the bytes are not reversed.",
-      "send_failed": "The request could not be sent to the module (see the logs)"
+      "send_failed": "The request could not be sent to the module (see the logs)",
+      "ghost_adapter": "This interface is a ghost (address 00:00:00:00:00:00): it cannot transmit. Choose the interface that carries the adapter's address."
     },
     "abort": {
       "no_esphome_device": "No ESPHome device found. Check that the ESPHome integration is configured in Home Assistant.",
@@ -265,7 +267,7 @@
         },
         "ac": {
           "name": "Command",
-          "description": "on, off, toggle…"
+          "description": "on, off, toggle… or \"pair\": a single pairing frame, with the module's reply (paired, unpaired, denied, no answer). The module must be in pairing mode."
         },
         "method": {
           "name": "Method",
@@ -278,6 +280,10 @@
         "interval_ms": {
           "name": "Interval",
           "description": "Advertising interval in milliseconds (mgmt method)."
+        },
+        "connectable": {
+          "name": "Connectable",
+          "description": "mgmt method only: advertise with the adapter's real address instead of a random one."
         }
       }
     }

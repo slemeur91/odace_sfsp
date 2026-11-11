@@ -18,6 +18,9 @@ CONF_MAC = "mac"
 CONF_ADAPTER_MAC = "adapter_mac"
 CONF_JEEDOM_KEY = "jeedom_key"
 CONF_DEVICES = "devices"
+# Modules « à associer » : UUID → échéance (horodatage). Conservé dans la
+# configuration pour survivre à un redémarrage de Home Assistant.
+CONF_AWAITING_PAIR = "awaiting_pair"
 CONF_UUID = "uuid"
 CONF_MODEL = "model"
 CONF_NAME = "name"

@@ -24,12 +24,18 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN, SIGNAL_DEVICES_CHANGED, SIGNAL_DEVICE_UPDATE
 from .coordinator import OdaceSFSPCoordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+# Durée maximale d'un mouvement. Passé ce délai sans annonce de fin de course du
+# module (annonce perdue, commande non reçue), le volet n'est plus affiché « en
+# ouverture » ou « en fermeture ».
+_MOVE_TIMEOUT = 120.0
 
 
 async def async_setup_entry(
@@ -87,6 +93,7 @@ class OdaceSFSPCover(CoverEntity, RestoreEntity):
         self._attr_is_closed: bool | None = None
         self._attr_is_opening = False
         self._attr_is_closing = False
+        self._cancel_move_timeout = None
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._uuid)},
             name=self._attr_name,
@@ -111,6 +118,31 @@ class OdaceSFSPCover(CoverEntity, RestoreEntity):
                 self._handle_update,
             )
         )
+        self.async_on_remove(self._stop_move_timeout)
+
+    @callback
+    def _stop_move_timeout(self) -> None:
+        if self._cancel_move_timeout is not None:
+            self._cancel_move_timeout()
+            self._cancel_move_timeout = None
+
+    @callback
+    def _refresh_move_timeout(self) -> None:
+        """(Ré)arme le délai de sécurité tant que le volet est affiché en mouvement."""
+        self._stop_move_timeout()
+        if self._attr_is_opening or self._attr_is_closing:
+            self._cancel_move_timeout = async_call_later(
+                self.hass, _MOVE_TIMEOUT, self._on_move_timeout
+            )
+
+    @callback
+    def _on_move_timeout(self, _now) -> None:
+        self._cancel_move_timeout = None
+        if self._attr_is_opening or self._attr_is_closing:
+            _LOGGER.debug("Volet %s : pas d'annonce de fin de course, mouvement terminé", self._uuid)
+            self._attr_is_opening = False
+            self._attr_is_closing = False
+            self.async_write_ha_state()
 
     @callback
     def _handle_update(self, result: Dict[str, Any]) -> None:
@@ -150,6 +182,7 @@ class OdaceSFSPCover(CoverEntity, RestoreEntity):
                 self._attr_current_cover_position = pos
                 self._attr_is_closed = (pos == 0)
 
+        self._refresh_move_timeout()
         self.async_write_ha_state()
 
     # ------------------------------------------------------------------
@@ -160,18 +193,21 @@ class OdaceSFSPCover(CoverEntity, RestoreEntity):
         await self._coord.async_send_command(self._uuid, "up")
         self._attr_is_opening = True
         self._attr_is_closing = False
+        self._refresh_move_timeout()
         self.async_write_ha_state()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         await self._coord.async_send_command(self._uuid, "down")
         self._attr_is_closing = True
         self._attr_is_opening = False
+        self._refresh_move_timeout()
         self.async_write_ha_state()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
         await self._coord.async_send_command(self._uuid, "stop")
         self._attr_is_opening = False
         self._attr_is_closing = False
+        self._refresh_move_timeout()
         self.async_write_ha_state()
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:

@@ -48,7 +48,8 @@
     "error": {
       "invalid_mac": "Adresse MAC invalide — format attendu : AA:BB:CC:DD:EE:FF",
       "invalid_service": "Nom de service invalide — indiquer le service déclaré dans le firmware ESPHome (ex : odace_send)",
-      "invalid_uuid": "UUID invalide — 6 caractères hexadécimaux requis (ex : 9c0300), 8 pour une scène. Vérifier que les octets ne sont pas inversés."
+      "invalid_uuid": "UUID invalide — 6 caractères hexadécimaux requis (ex : 9c0300), 8 pour une scène. Vérifier que les octets ne sont pas inversés.",
+      "ghost_adapter": "Cette interface est fantôme (adresse 00:00:00:00:00:00) : elle n'émet rien. Choisir l'interface qui porte l'adresse de l'adaptateur."
     }
   },
   "options": {
@@ -172,7 +173,8 @@
       "invalid_mac": "Adresse MAC invalide — format attendu : AA:BB:CC:DD:EE:FF",
       "invalid_service": "Nom de service invalide — indiquer le service déclaré dans le firmware ESPHome (ex : odace_send)",
       "invalid_uuid": "UUID invalide — 6 caractères hexadécimaux requis (ex : 9c0300), 8 pour une scène. Vérifier que les octets ne sont pas inversés.",
-      "send_failed": "La demande n'a pas pu être envoyée au module (voir les journaux)"
+      "send_failed": "La demande n'a pas pu être envoyée au module (voir les journaux)",
+      "ghost_adapter": "Cette interface est fantôme (adresse 00:00:00:00:00:00) : elle n'émet rien. Choisir l'interface qui porte l'adresse de l'adaptateur."
     },
     "abort": {
       "no_esphome_device": "Aucun module ESPHome trouvé. Vérifiez que l'intégration ESPHome est configurée dans Home Assistant.",
@@ -265,7 +267,7 @@
         },
         "ac": {
           "name": "Commande",
-          "description": "on, off, toggle…"
+          "description": "on, off, toggle… ou « pair » : une trame d'association seule, avec la réponse du module (associé, désassocié, refusé, aucune réponse). Le module doit être en mode association."
         },
         "method": {
           "name": "Méthode",
@@ -278,6 +280,10 @@
         "interval_ms": {
           "name": "Intervalle",
           "description": "Intervalle d'émission en millisecondes (méthode mgmt)."
+        },
+        "connectable": {
+          "name": "Connectable",
+          "description": "Méthode mgmt uniquement : émet avec l'adresse réelle de l'adaptateur au lieu d'une adresse aléatoire."
         }
       }
     }

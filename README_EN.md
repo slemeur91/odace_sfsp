@@ -21,7 +21,7 @@ This integration is a port of the Jeedom `beagle` plugin to Home Assistant.
 | `switch` | ✅ | [DCL manual](hardware/notice_DCL.pdf) |
 | `dcl` | ✅ | [DCL manual](hardware/notice_DCL.pdf) |
 | `generic` | ✅ | [Generic 10A NLR InOut actuator](hardware/manuel%20SCHS520192.pdf) |
-| `shutter` | — | [Roller shutter manual](hardware/notice_VR.pdf) · [Compatible motors](hardware/liste%20moteurs%20VR%20compatibles-Actionneur%20SE%20ma_j%209juillet2019.pdf) |
+| `shutter` | ✅ | [Roller shutter manual](hardware/notice_VR.pdf) · [Compatible motors](hardware/liste%20moteurs%20VR%20compatibles-Actionneur%20SE%20ma_j%209juillet2019.pdf) |
 | `plug` | — | [False-ceiling actuator](hardware/MFR82543-00%203mai19.pdf) |
 | `scene` | — | [Wireless grouped controls](hardware/GDE33208-0026Sept19.pdf) |
 
@@ -63,7 +63,7 @@ During the initial setup, the integration asks which protocol to use to talk to 
 
 <img src="images/menu-ajout-controleur.png" alt="Bluetooth controller selection menu" width="480">
 
-- **HCI**: a Bluetooth controller plugged directly into the machine hosting Home Assistant (Raspberry Pi, NUC, etc.) or passed through over USB to a VM (PROXMOX for example). Home Assistant automatically detects the available adapters (typically `hci0`). This is the simplest and most reliable mode.
+- **HCI**: a Bluetooth controller plugged directly into the machine hosting Home Assistant (Raspberry Pi, NUC, etc.) or passed through over USB to a VM (PROXMOX for example). Home Assistant automatically detects the available adapters (typically `hci0`) and selects the first real adapter by default. A ghost interface, with address `00:00:00:00:00:00`, is rejected. If the system renumbers the adapter at startup (`hci0` / `hci1`), the integration finds it on its own. This is the simplest and most reliable mode.
 
 <p>
   <img src="images/ajout-controleur-hci-1.png" alt="Adding an HCI Bluetooth controller, step 1" width="49%" align="top">
@@ -91,7 +91,9 @@ An Odace SFSP module is paired in learning mode:
 2. Within the next 60 s, open the **Configure** menu and choose **Add a module**. The screen lists the modules that announced themselves during the last minute, so press the module **before** opening it. If the list is empty, close the screen, press the module again and reopen it.
 3. Select the detected module, shown with its UUID and type. Enter a name, check the type (`switch`, `dcl`, `generic`, etc.) and confirm.
 
-For controllable modules (`dcl`, `generic`, `shutter`, `plug`), the pairing frame is sent automatically as long as the module is still blinking. If the delay has elapsed, press the module again: the frame is sent on the press, during the 30 minutes that follow the addition.
+For controllable modules (`dcl`, `generic`, `shutter`, `plug`), the pairing frame is sent as soon as you confirm, as with Jeedom, when the module was picked from the list of detected modules. Its type is then taken from the detection. If the delay has elapsed, press the module again: the frame is sent on the press, during the 30 minutes that follow the addition, even after a Home Assistant restart.
+
+Each step appears in the logs as `Association de <uuid> : …` (button press received, frame sent, module reply). A warning reports a module that does not answer.
 
 A module can also be added without learning mode, by choosing **Enter manually** and typing its UUID (logs/Jeedom format, or module label format).
 
@@ -160,7 +162,7 @@ Lets you view or change the two key elements inherited from Jeedom:
 The same screen offers, for a local Bluetooth controller, the **transmission method**:
 
 - **hcitool** (default): the original method, inherited from the Jeedom plugin. Commands are sent directly to the adapter.
-- **Linux kernel** (experimental): frames are handed to the kernel, without `hcitool` and without interrupting Home Assistant's Bluetooth scanning. If it fails, the integration falls back to `hcitool`.
+- **Linux kernel** (experimental): commands are handed to the kernel, without interrupting Home Assistant's Bluetooth scanning. If it fails, the integration falls back to `hcitool`. Pairing frames, however, are always sent with `hcitool`: the kernel transmits them with a random address, which the module rejects for pairing.
 
 This choice does not exist in ESPHome mode, which is not affected. Feedback on the Linux kernel method is welcome: it is meant to become the default.
 

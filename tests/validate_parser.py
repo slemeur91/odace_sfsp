@@ -8,7 +8,7 @@ Ce script extrait les paires (trame, résultat attendu) du log Jeedom :
 Puis il passe chaque trame au parseur Home Assistant porté et compare le
 dictionnaire normalisé à celui envoyé à Jeedom.
 
-Exécuté via ``python validate_parser.py`` depuis le dossier racine du projet.
+Exécuté via ``python tests/validate_parser.py <log>`` depuis le dossier racine du projet.
 """
 from __future__ import annotations
 
@@ -23,7 +23,9 @@ sys.path.insert(0, str(ROOT / "custom_components" / "odace_sfsp"))
 import parser  # noqa: E402  (port autonome, sans dépendance HA)
 
 
-LOG_PATH = Path("/sessions/kind-awesome-euler/mnt/uploads/beagle3.log")
+# Log Jeedom à valider : premier argument de la ligne de commande, sinon
+# tests/beagle3.log (non fourni dans le dépôt : il contient des trames réelles).
+LOG_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("beagle3.log")
 
 TRAME_RE = re.compile(r"\[DEBUG\] : ([0-9a-f]{40,})\s*$")
 SEND_RE = re.compile(r"Send to jeedom : (\{.*\})")
@@ -31,7 +33,10 @@ SEND_RE = re.compile(r"Send to jeedom : (\{.*\})")
 
 def run() -> int:
     if not LOG_PATH.exists():
-        print(f"Log introuvable: {LOG_PATH}")
+        print(
+            f"Log introuvable : {LOG_PATH}\n"
+            "Usage : python tests/validate_parser.py <log Jeedom du plugin beagle en mode debug>"
+        )
         return 1
 
     lines = LOG_PATH.read_text().splitlines()

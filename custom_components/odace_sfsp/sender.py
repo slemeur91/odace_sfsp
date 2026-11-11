@@ -193,8 +193,18 @@ _EXT_ADV_HANDLE = "03"
 
 
 # Valeur retournée par _hcitool quand la commande n'a pas pu être exécutée du tout
-# (hcitool absent, interface inexistante ou DOWN) — à distinguer d'un status HCI.
+# (hcitool absent, interface inexistante ou DOWN, ou bloqué) — à distinguer d'un
+# status HCI.
 _HCITOOL_FAILED = -1
+
+# Durée maximale d'une commande hcitool ou hciconfig. Un adaptateur USB qui
+# décroche peut bloquer l'outil indéfiniment : sans limite, le verrou de
+# l'interface ne serait jamais rendu et toutes les commandes suivantes
+# attendraient en silence.
+_TOOL_TIMEOUT = 5.0
+
+# Status HCI « Command Disallowed »
+_HCI_COMMAND_DISALLOWED = 0x0C
 
 
 async def _hcitool(hci_index: int, args: str) -> int | None:
@@ -214,7 +224,16 @@ async def _hcitool(hci_index: int, args: str) -> int | None:
     except OSError as err:
         _LOGGER.warning("hcitool introuvable ou non exécutable : %s", err)
         return _HCITOOL_FAILED
-    out, err = await proc.communicate()
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), _TOOL_TIMEOUT)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        _LOGGER.error(
+            "hcitool bloqué plus de %.0f s sur hci%d (adaptateur qui ne répond plus ?) : abandon",
+            _TOOL_TIMEOUT, hci_index,
+        )
+        return _HCITOOL_FAILED
     if proc.returncode != 0:
         _LOGGER.warning("hcitool failed (%s): %s", " ".join(cmd), err.decode(errors="ignore"))
         return _HCITOOL_FAILED
@@ -235,10 +254,15 @@ async def _send_extended(hci_index: int, payload_spaced: str) -> int | None:
     """
     h = _EXT_ADV_HANDLE
     # props 0x0010 (legacy non connectable), 100 ms, canaux 37/38/39, adresse publique, PHY 1M
-    status = await _hcitool(
-        hci_index,
-        f"0x08 0x0036 {h} 10 00 A0 00 00 A0 00 00 07 00 00 00 00 00 00 00 00 00 7F 01 00 01 00 00",
-    )
+    params = f"0x08 0x0036 {h} 10 00 A0 00 00 A0 00 00 07 00 00 00 00 00 00 00 00 00 7F 01 00 01 00 00"
+    status = await _hcitool(hci_index, params)
+    if status == _HCI_COMMAND_DISALLOWED:
+        # Set encore actif : émission précédente interrompue (arrêt de Home Assistant
+        # pendant l'envoi). Le désactiver et le libérer, puis réessayer une fois.
+        _LOGGER.debug("hci%d : set d'advertising %s resté actif, libération", hci_index, h)
+        await _hcitool(hci_index, f"0x08 0x0039 00 01 {h} 00 00 00")
+        await _hcitool(hci_index, f"0x08 0x003C {h}")
+        status = await _hcitool(hci_index, params)
     if status != 0:
         return status
     status = await _hcitool(hci_index, f"0x08 0x0037 {h} 03 01 1F {payload_spaced}")
@@ -258,7 +282,9 @@ async def _send_extended(hci_index: int, payload_spaced: str) -> int | None:
 async def _send_legacy(hci_index: int, payload_spaced: str) -> bool:
     """Émission via les commandes LE legacy (contrôleurs BT 4.x).
 
-    Retourne False si hcitool n'a pas pu activer l'advertising (interface absente).
+    Retourne False si la trame n'a pas pu être chargée dans le contrôleur :
+    interface absente, ou contrôleur qui refuse les commandes legacy (adaptateur
+    Bluetooth 5 passé en commandes étendues). Dans ce cas rien n'est émis.
     """
     # Désactive le scan passif de BlueZ avant d'activer l'advertising.
     # Sur la plupart des chipsets BLE, scan et advertising sont mutuellement
@@ -267,7 +293,18 @@ async def _send_legacy(hci_index: int, payload_spaced: str) -> bool:
     await _hcitool(hci_index, "0x08 0x000c 00 00")
     await asyncio.sleep(0.05)  # laisse le contrôleur sortir du mode scan
 
-    await _hcitool(hci_index, f"0x08 0x0008 1F {payload_spaced}")
+    data_status = await _hcitool(hci_index, f"0x08 0x0008 1F {payload_spaced}")
+    if data_status not in (0, None):
+        # Trame non chargée : rien ne sera émis. Rétablir le scan avant de sortir.
+        await _hcitool(hci_index, "0x08 0x000c 01 00")
+        if data_status == _HCITOOL_FAILED:
+            _LOGGER.error("hci%d : émission impossible, hcitool ne peut pas piloter l'interface", hci_index)
+        else:
+            _LOGGER.error(
+                "hci%d : le contrôleur refuse la trame en mode legacy (status 0x%02x) : rien n'a été émis",
+                hci_index, data_status,
+            )
+        return False
     await _hcitool(hci_index, "0x08 0x0006 A0 00 A0 00 03 00 00 00 00 00 00 00 00 07 00")
     status = await _hcitool(hci_index, "0x08 0x000a 01")
     if status == _HCITOOL_FAILED:
@@ -493,28 +530,18 @@ def hci_index_from_name(name: str) -> int:
 
 
 def read_controller_mac(hci_name: str) -> str | None:
-    """Lit la MAC d'un contrôleur Bluetooth (lecture synchrone).
+    """Lit la MAC d'un contrôleur Bluetooth avec ``hciconfig`` (lecture synchrone).
 
-    Ordre de tentatives :
-    1. sysfs ``/sys/class/bluetooth/<hci>/address`` (sans outil externe)
-    2. ``hciconfig <hci>`` (fallback si sysfs indisponible)
+    Le noyau Linux ne publie pas l'adresse d'un adaptateur dans sysfs (le dossier
+    ``/sys/class/bluetooth/hciX`` existe, mais sans fichier ``address``) : il faut
+    passer par hciconfig, ou par le canal de gestion du noyau (voir ``mgmt.py``).
+    Retourne ``00:00:00:00:00:00`` pour un contrôleur sans adresse valide (interface
+    fantôme), None si hciconfig est indisponible.
     """
-    # 1. sysfs
-    try:
-        sysfs = f"/sys/class/bluetooth/{hci_name}/address"
-        with open(sysfs) as fh:
-            mac = fh.read().strip().upper()
-        if mac and mac != "00:00:00:00:00:00":
-            _LOGGER.debug("read_controller_mac %s via sysfs : %s", hci_name, mac)
-            return mac
-    except Exception:
-        pass
-
-    # 2. hciconfig
     try:
         import subprocess
         out = subprocess.check_output(
-            ["hciconfig", hci_name], stderr=subprocess.STDOUT
+            ["hciconfig", hci_name], stderr=subprocess.STDOUT, timeout=_TOOL_TIMEOUT
         ).decode()
         for line in out.splitlines():
             line = line.strip()

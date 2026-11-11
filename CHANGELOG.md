@@ -4,6 +4,46 @@ Toutes les évolutions notables de l'intégration Schneider Odace SFSP sont cons
 
 Le détail de chaque version, bêtas comprises, est disponible sur la page des [releases](https://github.com/slemeur91/odace_sfsp/releases).
 
+## [2.2.1] - 2026-11-11
+
+Version corrective, recommandée à tous, en particulier si l'adaptateur Bluetooth apparaît tantôt en `hci0`, tantôt en `hci1`.
+
+### Corrections
+
+#### Adaptateur Bluetooth
+
+- Choix de l'interface : le noyau ne publie pas l'adresse des adaptateurs dans sysfs, l'intégration ne pouvait donc pas reconnaître son adaptateur quand le système le renumérotait (`hci0` / `hci1`) ou laissait une interface fantôme (`00:00:00:00:00:00`). L'adresse est désormais lue par `hciconfig`, ou par le canal de gestion du noyau avec la méthode Noyau Linux. Le défaut touchait les deux méthodes d'émission.
+- Un adaptateur réel éteint est rallumé quand aucune interface ne répond.
+- L'interface fantôme n'est plus proposée par défaut et ne peut plus être choisie, à l'installation comme dans « Réseau ».
+
+#### Association
+
+- Méthode Noyau Linux : l'association ne fonctionnait pas, le module ignorant une trame d'association émise avec une adresse aléatoire. Les trames d'association passent désormais par `hcitool`, avec l'adresse réelle de l'adaptateur ; les commandes restent émises par le noyau. Sans `hcitool`, dernier recours par le noyau en annonce connectable.
+- « Ajouter un module » : si le module vient d'être détecté, la trame d'association est envoyée immédiatement, comme avec Jeedom, et le modèle détecté est repris automatiquement.
+- La marque « à associer » est conservée après un redémarrage de Home Assistant (30 minutes au maximum).
+- Service `add_device` : lance l'association comme le menu. Service `bind_device` : refuse les scènes et les interrupteurs.
+
+#### Émission
+
+- `hcitool` : une trame refusée par l'adaptateur est signalée en erreur au lieu d'être annoncée comme envoyée. Un set d'advertising resté actif après une émission interrompue est libéré, puis l'envoi est réessayé.
+- `hcitool` et `hciconfig` : abandon après 5 secondes sans réponse, pour ne plus bloquer les commandes suivantes.
+
+#### Divers
+
+- Modifier un module avec l'UUID d'un autre module affiche une erreur au lieu d'écraser cet autre module.
+- Volet : sans annonce de fin de course, il n'est plus affiché en mouvement au-delà de 2 minutes.
+- Import JSON : une valeur non textuelle n'interrompt plus l'import.
+
+### Ajouts
+
+- Journaux : chaque étape d'une association apparaît sous la forme « Association de <uuid> : … », avec un avertissement si le module ne répond pas.
+- Service `test_send` : `ac: pair` envoie une trame d'association seule et retourne la réponse du module (`paired`, `unpaired`, `denied`, `no_answer`) ; option `connectable` pour la méthode `mgmt`.
+
+### Dépôt
+
+- `tests/validate_parser.py` : le log Jeedom à valider est passé en argument.
+- Retrait de `gazpar_energy.py`, sans rapport avec l'intégration.
+
 ## [2.2.0] - 2026-10-11
 
 Le fonctionnement par défaut est celui de la version 2.1.1. Cette version ajoute une seconde méthode d'émission pour le contrôleur Bluetooth local, proposée à titre expérimental.
