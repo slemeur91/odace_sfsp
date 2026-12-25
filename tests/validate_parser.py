@@ -18,9 +18,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "custom_components" / "odace_sfsp"))
+sys.path.insert(0, str(Path(__file__).parent))
 
-import parser  # noqa: E402  (port autonome, sans dépendance HA)
+import conftest  # noqa: E402,F401  (simule Home Assistant)
+from custom_components.odace_sfsp import parser  # noqa: E402
 
 
 # Log Jeedom à valider : premier argument de la ligne de commande, sinon
@@ -40,7 +41,7 @@ def run() -> int:
         return 1
 
     lines = LOG_PATH.read_text().splitlines()
-    parser.reset_dedupe()
+    dedupe = parser.DedupeState()
 
     cases = []
     i = 0
@@ -64,7 +65,7 @@ def run() -> int:
         # Le log Jeedom envoie au format {'devices': {uuid: {mac, uuid, model, data}}}
         exp_payload = list(expected["devices"].values())[0]
         mac = exp_payload["mac"]
-        got = parser.parse_trame(trame, mac)
+        got = parser.parse_trame(trame, mac, dedupe)
         if got is None:
             # Peut être filtré par la déduplication -> accepté si l'original le serait aussi
             print(f"SKIP trame dédupliquée {trame[:40]}...")

@@ -14,7 +14,7 @@ Ce qui a été vérifié sur du matériel réel (DCL, octobre 2026) :
 - pour l'association, en revanche, il ne répond pas à une trame émise avec une
   adresse aléatoire (constaté en novembre 2026) : les trames d'association
   partent par hcitool, avec l'adresse réelle de l'adaptateur (voir
-  ``OdaceSFSPCoordinator.async_send_pair``) ;
+  ``PairingManager.async_send_pair``) ;
 - le noyau ne coupe pas le scan pendant l'émission, contrairement à la séquence
   hcitool.
 

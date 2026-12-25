@@ -11,34 +11,11 @@ from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, Supp
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 
-from .const import (
-    AC,
-    CONF_ESPHOME_ENTRY_ID,
-    CONF_ESPHOME_REPEAT,
-    CONF_ESPHOME_SERVICE,
-    CONF_HCI,
-    CONF_HCI_METHOD,
-    CONF_JEEDOM_KEY,
-    CONF_MAC,
-    CONF_MQTT_TOPIC,
-    CONF_SEND_MODE,
-    DEFAULT_ESPHOME_REPEAT,
-    DEFAULT_ESPHOME_SERVICE,
-    DEFAULT_HCI,
-    DEFAULT_MQTT_TOPIC,
-    DOMAIN,
-    HCI_METHOD_HCITOOL,
-    HCI_METHODS,
-    MODEL_SCENE,
-    PAIRABLE_MODELS,
-    SEND_MODE_HCI,
-    SUPPORTED_MODELS,
-)
-from .coordinator import OdaceSFSPCoordinator
+from .const import AC, DOMAIN, HCI_METHODS, MODEL_SCENE, PAIRABLE_MODELS, SUPPORTED_MODELS
+from .coordinator import OdaceSFSPCoordinator, connection_settings
 
 _LOGGER = logging.getLogger(__name__)
 
-# FIX : Platform.SCENE ajouté pour le modèle "scene"
 PLATFORMS: list[Platform] = [
     Platform.LIGHT,
     Platform.EVENT,
@@ -149,7 +126,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _svc_learn(call: ServiceCall) -> None:
         for coord in _coordinators(hass):
-            coord.start_learn(call.data["timeout"])
+            if coord.start_learn(call.data["timeout"]):
+                break  # un module vient d'être enregistré
 
     async def _svc_add_device(call: ServiceCall) -> None:
         uuid, model = call.data["uuid"], call.data["model"]
@@ -173,7 +151,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 "name": call.data.get("name") or f"Odace SFSP {model} {uuid}",
             }
         )
-        coord.start_pairing(uuid, send_now=in_pairing_mode)
+        coord.pairing.start_pairing(uuid, send_now=in_pairing_mode)
 
     async def _svc_remove_device(call: ServiceCall) -> None:
         await _coordinator_for(hass, call.data["uuid"]).async_remove_device(call.data["uuid"])
@@ -189,7 +167,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 f"Odace SFSP : le module {call.data['uuid']} ({device.get('model')})"
                 " ne s'associe pas au contrôleur"
             )
-        if not await coord.async_send_pair(call.data["uuid"]):
+        if not await coord.pairing.async_send_pair(call.data["uuid"]):
             raise HomeAssistantError(
                 f"Odace SFSP : la trame d'association n'a pas pu être envoyée au module"
                 f" {call.data['uuid']} (voir les journaux)"
@@ -222,7 +200,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Ne recharger que si les paramètres réseau ont réellement changé.
+    """Ne recharger que si les paramètres de connexion ont réellement changé.
 
     Les opérations sur les devices (ajout/modif/suppression) appellent
     async_update_entry pour persister CONF_DEVICES, ce qui déclencherait
@@ -233,21 +211,7 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     if coord is None:
         await hass.config_entries.async_reload(entry.entry_id)
         return
-    # Mêmes valeurs par défaut que le coordinator : une clé absente de la
-    # configuration ne doit pas être prise pour un changement.
-    data = entry.data
-    send_mode = data.get(CONF_SEND_MODE, SEND_MODE_HCI)
-    if (
-        send_mode != coord.send_mode
-        or (send_mode == SEND_MODE_HCI and data.get(CONF_HCI, DEFAULT_HCI) != coord.hci_name)
-        or data.get(CONF_HCI_METHOD, HCI_METHOD_HCITOOL) != coord.hci_method
-        or data.get(CONF_MAC, "00:00:00:00:00:00") != coord.dongle_mac
-        or data.get(CONF_MQTT_TOPIC, DEFAULT_MQTT_TOPIC) != coord.mqtt_topic
-        or data.get(CONF_JEEDOM_KEY, "") != coord.jeedom_key
-        or data.get(CONF_ESPHOME_ENTRY_ID, "") != coord.esphome_entry_id
-        or data.get(CONF_ESPHOME_SERVICE, DEFAULT_ESPHOME_SERVICE) != coord.esphome_service
-        or data.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT) != coord.esphome_repeat
-    ):
+    if connection_settings(entry.data) != coord.settings:
         await hass.config_entries.async_reload(entry.entry_id)
 
 

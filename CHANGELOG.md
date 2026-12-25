@@ -4,6 +4,52 @@ Toutes les évolutions notables de l'intégration Schneider Odace SFSP sont cons
 
 Le détail de chaque version, bêtas comprises, est disponible sur la page des [releases](https://github.com/slemeur91/odace_sfsp/releases).
 
+## [2.3.0] - 2026-12-25
+
+Réorganisation interne du code, et corrections qui concernent surtout les installations avec plusieurs contrôleurs ou un ESP32. Les entités et la configuration sont celles de la version 2.2.2 : rien n'est à refaire après la mise à jour.
+
+### Corrections
+
+#### Plusieurs contrôleurs
+
+- Un module n'appartient plus qu'à un seul contrôleur. Le service `start_learn` ne l'enregistre plus sur chacun d'eux, et un module déjà enregistré sur un autre contrôleur est refusé à l'ajout, à la modification et à l'import.
+
+#### Mode ESPHome
+
+- ESP32 hors ligne ou appel en échec : la commande est signalée en erreur au lieu d'être affichée comme réussie.
+- Avec plusieurs ESP32, la commande ne peut plus partir d'un autre appareil que celui choisi. L'action est retrouvée par le nom de l'appareil, et non plus seulement par son titre.
+
+#### Association
+
+- Mode apprentissage : une seule trame d'association par appui, même si deux annonces arrivent presque ensemble.
+- Rechargement de l'intégration : plus aucune trame en attente n'est envoyée ensuite, et un désappairage en cours se termine normalement.
+
+#### Contrôleur local
+
+- `hcitool` : l'émission est arrêtée même si l'envoi est interrompu, par exemple à l'arrêt de Home Assistant.
+- Adaptateur Bluetooth 4 : un refus d'émettre est signalé en erreur.
+
+#### Scènes
+
+- La recherche de scènes aboutit même si d'autres commandes sont en attente.
+
+### Code
+
+- `coordinator.py` est découpé : le contrôleur Bluetooth local passe dans `adapter.py`, l'association et le désappairage dans `pairing.py`.
+- Les cinq plateformes partagent une base commune, `entity.py`.
+- Le décodage des trames est décrit par des tables au lieu d'être répété pour chaque modèle.
+- Un seul mécanisme de rallumage de l'adaptateur au lieu de deux. Une interface fantôme n'est plus jamais rallumée.
+- Retrait du code et des constantes inutilisés.
+
+### Journaux
+
+- La ligne `Beagle found…` du mode débogage est retirée : la ligne `Odace SFSP RX` donne les mêmes informations.
+- La ligne de démarrage a le même format dans tous les modes.
+
+### Tests
+
+- Le dépôt contient désormais des tests automatiques, dans `tests/` : décodage et construction des trames, choix de l'adaptateur, association, entités, services, menus et cas d'erreur. Home Assistant et les outils Bluetooth y sont simulés.
+
 ## [2.2.2] - 2026-12-25
 
 Version corrective. Aucun module n'est à réassocier.

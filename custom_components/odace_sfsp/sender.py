@@ -21,12 +21,15 @@ import binascii
 import logging
 import re
 import secrets
+import subprocess
+import time
 from typing import Any, Dict
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import cmac
 from cryptography.hazmat.primitives.ciphers import algorithms
 
+from . import mgmt
 from .const import (
     AC,
     CFTARGET,
@@ -57,11 +60,9 @@ _LOGGER = logging.getLogger(__name__)
 _hci_locks: dict[int, asyncio.Lock] = {}
 
 
-def _get_hci_lock(hci_index: int) -> asyncio.Lock:
-    """Retourne (en créant si besoin) le verrou pour hci<hci_index>."""
-    if hci_index not in _hci_locks:
-        _hci_locks[hci_index] = asyncio.Lock()
-    return _hci_locks[hci_index]
+def hci_lock(hci_index: int) -> asyncio.Lock:
+    """Verrou de l'interface hci<hci_index>."""
+    return _hci_locks.setdefault(hci_index, asyncio.Lock())
 
 
 # ---------------------------------------------------------------------------
@@ -121,14 +122,7 @@ def build_frame(device: Dict[str, Any], frame_type: str, jeedom_key: str, data: 
 
 
 def _compute_buffer(dongle_mac: str, trame: str) -> bytes:
-    mac = "".join(
-        reversed(
-            [
-                dongle_mac.replace(":", "")[i : i + 2]
-                for i in range(0, len(dongle_mac.replace(":", "")), 2)
-            ]
-        )
-    ).lower()
+    mac = "".join(reversed(dongle_mac.lower().split(":")))
     replaced = trame[22:30] + "FF" + trame[32:]
     payload = replaced.replace(" ", "").lower()
     if trame[22:24].upper() != GATEWAY["binding"]:  # une trame d'association contient la clé
@@ -152,7 +146,7 @@ def craft_payload(
     """Construit la trame finale (62 caractères hex).
 
     ``dongle_mac`` est la MAC du contrôleur BLE :
-    - Mode HCI  : MAC du dongle USB (lue depuis sysfs/hciconfig)
+    - Mode HCI  : MAC du dongle USB (lue par hciconfig ou par le noyau)
     - Mode ESP32 : MAC Bluetooth de l'ESP32 (saisie dans le config flow)
     """
     try:
@@ -230,6 +224,9 @@ _HCITOOL_FAILED = -1
 # attendraient en silence.
 _TOOL_TIMEOUT = 5.0
 
+# Durée de diffusion d'une trame (secondes)
+_ADV_DURATION = 0.5
+
 # Status HCI « Command Disallowed »
 _HCI_COMMAND_DISALLOWED = 0x0C
 
@@ -299,26 +296,30 @@ async def _send_extended(hci_index: int, payload_spaced: str) -> int | None:
         status = await _hcitool(hci_index, params)
     if status != 0:
         return status
-    status = await _hcitool(hci_index, f"0x08 0x0037 {h} 03 01 1F {payload_spaced}")
-    if status != 0:
+    enabled = False
+    try:
+        status = await _hcitool(hci_index, f"0x08 0x0037 {h} 03 01 1F {payload_spaced}")
+        if status == 0:
+            enabled = True  # dès maintenant : l'attente peut être interrompue après l'envoi
+            status = await _hcitool(hci_index, f"0x08 0x0039 01 01 {h} 00 00 00")
+        if status == 0:
+            await asyncio.sleep(_ADV_DURATION)
         return status
-    status = await _hcitool(hci_index, f"0x08 0x0039 01 01 {h} 00 00 00")
-    if status != 0:
-        # Libère le handle même en cas d'échec pour ne pas laisser de set orphelin
-        await _hcitool(hci_index, f"0x08 0x003C {h}")
-        return status
-    await asyncio.sleep(0.5)
-    await _hcitool(hci_index, f"0x08 0x0039 00 01 {h} 00 00 00")
-    await _hcitool(hci_index, f"0x08 0x003C {h}")
-    return 0
+    finally:
+        # Toujours arrêter l'annonce et libérer le set, y compris si l'envoi est
+        # interrompu (arrêt de Home Assistant) : sans cela l'adaptateur continuerait
+        # à diffuser la dernière commande.
+        if status != _HCITOOL_FAILED:
+            if enabled:
+                await _hcitool(hci_index, f"0x08 0x0039 00 01 {h} 00 00 00")
+            await _hcitool(hci_index, f"0x08 0x003C {h}")
 
 
 async def _send_legacy(hci_index: int, payload_spaced: str) -> bool:
     """Émission via les commandes LE legacy (contrôleurs BT 4.x).
 
-    Retourne False si la trame n'a pas pu être chargée dans le contrôleur :
-    interface absente, ou contrôleur qui refuse les commandes legacy (adaptateur
-    Bluetooth 5 passé en commandes étendues). Dans ce cas rien n'est émis.
+    Retourne False si rien n'a été émis : interface absente, ou contrôleur qui refuse
+    la trame ou l'émission (adaptateur Bluetooth 5 passé en commandes étendues).
     """
     # Désactive le scan passif de BlueZ avant d'activer l'advertising.
     # Sur la plupart des chipsets BLE, scan et advertising sont mutuellement
@@ -326,36 +327,34 @@ async def _send_legacy(hci_index: int, payload_spaced: str) -> bool:
     # ignoré ou produire une trame corrompue → CMAC invalide → module rejette.
     if await _hcitool(hci_index, "0x08 0x000c 00 00") == _HCITOOL_FAILED:
         return False  # interface injoignable : inutile d'enchaîner les commandes
-    await asyncio.sleep(0.05)  # laisse le contrôleur sortir du mode scan
-
-    data_status = await _hcitool(hci_index, f"0x08 0x0008 1F {payload_spaced}")
-    if data_status not in (0, None):
-        # Trame non chargée : rien ne sera émis.
-        if data_status == _HCITOOL_FAILED:
-            _LOGGER.error("hci%d : émission impossible, hcitool ne peut pas piloter l'interface", hci_index)
-            return False
-        await _hcitool(hci_index, "0x08 0x000c 01 00")  # rétablir le scan avant de sortir
-        _LOGGER.error(
-            "hci%d : le contrôleur refuse la trame en mode legacy (status 0x%02x) : rien n'a été émis",
-            hci_index, data_status,
-        )
-        return False
-    await _hcitool(hci_index, "0x08 0x0006 A0 00 A0 00 03 00 00 00 00 00 00 00 00 07 00")
-    status = await _hcitool(hci_index, "0x08 0x000a 01")
+    status: int | None = None
+    enabled = False
+    try:
+        await asyncio.sleep(0.05)  # laisse le contrôleur sortir du mode scan
+        status = await _hcitool(hci_index, f"0x08 0x0008 1F {payload_spaced}")
+        if status in (0, None):
+            await _hcitool(hci_index, "0x08 0x0006 A0 00 A0 00 03 00 00 00 00 00 00 00 00 07 00")
+            enabled = True  # dès maintenant : l'attente peut être interrompue après l'envoi
+            status = await _hcitool(hci_index, "0x08 0x000a 01")
+        if status in (0, None):
+            await asyncio.sleep(_ADV_DURATION)
+            return True
+    finally:
+        # Toujours arrêter l'annonce et rétablir le scan passif, même si l'envoi est
+        # interrompu (voir _send_extended)
+        if status != _HCITOOL_FAILED:
+            if enabled:
+                await _hcitool(hci_index, "0x08 0x000a 00")
+                await _hcitool(hci_index, "0x08 0x000b 00 10 00 10 00 00 00")
+            await _hcitool(hci_index, "0x08 0x000c 01 00")
     if status == _HCITOOL_FAILED:
         _LOGGER.error("hci%d : émission impossible, hcitool ne peut pas piloter l'interface", hci_index)
-        return False
-    if status not in (0, None):
-        _LOGGER.warning("Le contrôleur hci%d a refusé l'advertising legacy (status 0x%02x)", hci_index, status)
-    await asyncio.sleep(0.5)
-
-    # Désactive l'advertising
-    await _hcitool(hci_index, "0x08 0x000a 00")
-
-    # Restaure le scan passif LE
-    await _hcitool(hci_index, "0x08 0x000b 00 10 00 10 00 00 00")
-    await _hcitool(hci_index, "0x08 0x000c 01 00")
-    return True
+    else:
+        _LOGGER.error(
+            "hci%d : le contrôleur refuse l'émission en mode legacy (status 0x%02x) : rien n'a été émis",
+            hci_index, status,
+        )
+    return False
 
 
 async def async_send(hci_index: int, payload: str, method: str = HCI_METHOD_HCITOOL) -> bool:
@@ -375,10 +374,9 @@ async def async_send(hci_index: int, payload: str, method: str = HCI_METHOD_HCIT
     payload_spaced = " ".join(payload[i : i + 2] for i in range(0, len(payload), 2)).upper()
     _LOGGER.info("Send to BLE [HCI hci%d]: %s", hci_index, redact_payload(payload))
 
-    async with _get_hci_lock(hci_index):
+    async with hci_lock(hci_index):
         if method == HCI_METHOD_MGMT:
-            from .mgmt import async_send_mgmt  # noqa: PLC0415
-            if await async_send_mgmt(hci_index, payload):
+            if await mgmt.async_send_mgmt(hci_index, payload):
                 return True
             _LOGGER.warning("hci%d : émission par le noyau en échec, repli sur hcitool", hci_index)
         status = await _send_extended(hci_index, payload_spaced)
@@ -452,97 +450,93 @@ _ESPHOME_CALL_DURATION = 0.55
 _esphome_locks: dict[str, asyncio.Lock] = {}
 
 
+# Délai maximal pour que Home Assistant transmette un appel à l'ESP32
+_ESPHOME_CALL_TIMEOUT = 10.0
+
+
+def esphome_service_prefixes(entry) -> list[str]:
+    """Préfixes possibles des actions ``esphome.*`` d'un appareil, le plus sûr d'abord.
+
+    Home Assistant nomme ces actions ``<nom de l'appareil>_<service>``. Le titre de
+    l'entrée peut être différent (nom convivial) : il ne sert qu'en dernier.
+    """
+    device_info = getattr(getattr(entry, "runtime_data", None), "device_info", None)
+    names = (
+        getattr(device_info, "name", None),
+        (getattr(entry, "data", None) or {}).get("device_name"),
+        entry.title,
+    )
+    prefixes = (f"{n.lower().replace(' ', '_').replace('-', '_')}_" for n in names if n)
+    return list(dict.fromkeys(prefixes))
+
+
+def _find_esphome_action(hass, entry, service_name: str) -> str | None:
+    """Action ``esphome.*`` de cet appareil, None si elle n'existe pas."""
+    actions = hass.services.async_services().get("esphome", {})
+    for prefix in esphome_service_prefixes(entry):
+        if prefix + service_name in actions:
+            return prefix + service_name
+    # Nom non reconnu : chercher par la fin du nom, sauf s'il existe un autre ESP32.
+    # La trame partirait alors peut-être du mauvais appareil.
+    if len(hass.config_entries.async_entries("esphome")) == 1:
+        found = [a for a in actions if a == service_name or a.endswith(f"_{service_name}")]
+        if len(found) == 1:
+            return found[0]
+    _LOGGER.error(
+        "Service ESPHome '%s' introuvable pour '%s'. Services ESPHome disponibles : %s",
+        service_name, entry.title,
+        sorted(actions) or ["(aucun — firmware pas encore flashé ?)"],
+    )
+    return None
+
+
 async def async_send_esphome_api(
     hass, entry_id: str, service_name: str, payload: str, repeat: int = 1
 ) -> bool:
-    """Envoie la trame BLE via un service custom déclaré dans le firmware ESPHome.
+    """Envoie la trame par un service déclaré dans le firmware d'un ESP32 ESPHome.
 
-    Le device ESPHome doit exposer un service ``service_name`` (ex: ``odace_send``)
-    avec une variable ``payload`` (string).  L'appel HA est :
-      domain  = "esphome"
-      service = "<device_name>_<service_name>"
-      data    = {"payload": "<hex>"}
-
-    ``entry_id`` est l'entry_id de la config entry ESPHome dans HA.
-    Le nom du device (slug) est déduit du titre de cette config entry.
+    Le firmware doit exposer un service ``service_name`` (ex. ``odace_send``) avec une
+    variable ``payload`` (string), qui diffuse la trame. ``entry_id`` est l'entrée de
+    configuration ESPHome de l'appareil.
 
     Le firmware documenté répète lui-même la trame pendant 0,5 s à chaque appel :
     un seul appel (``repeat`` = 1) équivaut au mode HCI. ``repeat`` sert aux
     firmwares personnels dont le service n'émet que brièvement. Les commandes
     sont envoyées l'une après l'autre.
+
+    Retourne False si l'ESP32 est hors ligne ou si l'appel échoue.
     """
     if not validate_payload(payload):
         _LOGGER.warning("Payload invalide, envoi ESPHome API annulé : %s", redact_payload(payload))
         return False
-
-    payload_clean = payload.replace(" ", "").upper()
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is None:
+        _LOGGER.error("Config entry ESPHome introuvable (entry_id=%s)", entry_id)
+        return False
 
     try:
-        entry = hass.config_entries.async_get_entry(entry_id)
-        if entry is None:
-            _LOGGER.error(
-                "Config entry ESPHome introuvable (entry_id=%s)", entry_id
-            )
-            return False
-
-        # Résolution du service ESPHome :
-        # 1. Essai avec le slug calculé depuis le titre de la config entry
-        # 2. Si absent, recherche parmi tous les services esphome.* pour trouver
-        #    celui qui correspond à l'action demandée — robuste face aux variations
-        #    de slugification entre versions HA/ESPHome.
-        all_esphome_svcs = hass.services.async_services().get("esphome", {})
-
-        device_slug = entry.title.lower().replace(" ", "_").replace("-", "_")
-        ha_service = f"{device_slug}_{service_name}"
-
-        if ha_service not in all_esphome_svcs:
-            # Recherche large : service_name exact ou suffixe _{service_name}
-            candidates = [
-                s for s in all_esphome_svcs
-                if s == service_name or s.endswith(f"_{service_name}")
-            ]
-            if len(candidates) == 1:
-                ha_service = candidates[0]
-                _LOGGER.debug(
-                    "Service ESPHome trouvé par recherche : esphome.%s", ha_service
-                )
-            elif len(candidates) > 1:
-                # Préférer celui qui commence par le slug du device
-                preferred = [c for c in candidates if c.startswith(f"{device_slug}_")]
-                ha_service = preferred[0] if preferred else candidates[0]
-                _LOGGER.debug(
-                    "Plusieurs services ESPHome candidats, sélection : esphome.%s", ha_service
-                )
-            else:
-                _LOGGER.error(
-                    "Service ESPHome '%s' introuvable pour '%s'. "
-                    "Services ESPHome disponibles : %s",
-                    service_name,
-                    entry.title,
-                    sorted(all_esphome_svcs.keys()) or ["(aucun — firmware pas encore flashé ?)"],
-                )
-                return False
-
-        repeat = max(1, int(repeat))
         async with _esphome_locks.setdefault(entry_id, asyncio.Lock()):
-            for _ in range(repeat):
-                await hass.services.async_call(
-                    "esphome",
-                    ha_service,
-                    {"payload": payload_clean},
-                    blocking=False,
-                )
-                await asyncio.sleep(_ESPHOME_CALL_DURATION)
-
-        _LOGGER.info(
-            "Send to BLE [ESPHome API esphome.%s]: %s (%d appel(s))",
-            ha_service, redact_payload(payload), repeat,
-        )
-        return True
-
-    except Exception as err:
-        _LOGGER.error("Erreur lors de l'appel ESPHome API : %s", err)
+            if not getattr(getattr(entry, "runtime_data", None), "available", True):
+                _LOGGER.error("ESP32 '%s' hors ligne : rien n'a été émis", entry.title)
+                return False
+            action = _find_esphome_action(hass, entry, service_name)
+            if action is None:
+                return False
+            for _ in range(max(1, int(repeat))):
+                started = time.monotonic()
+                # Attendre la fin de l'appel : c'est le seul moyen de connaître un échec
+                async with asyncio.timeout(_ESPHOME_CALL_TIMEOUT):
+                    await hass.services.async_call(
+                        "esphome", action, {"payload": payload}, blocking=True
+                    )
+                await asyncio.sleep(max(0.0, _ESPHOME_CALL_DURATION - (time.monotonic() - started)))
+    except Exception as err:  # noqa: BLE001 - quelle que soit la cause, rien n'est parti
+        _LOGGER.error("Échec de l'envoi par l'ESP32 '%s' : %s: %s", entry.title, type(err).__name__, err)
         return False
+    _LOGGER.info(
+        "Send to BLE [ESPHome API esphome.%s]: %s (%d appel(s))", action, redact_payload(payload), repeat
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -567,7 +561,6 @@ def read_controller_mac(hci_name: str) -> str | None:
     fantôme), None si hciconfig est indisponible.
     """
     try:
-        import subprocess
         out = subprocess.check_output(
             ["hciconfig", hci_name], stderr=subprocess.STDOUT, timeout=_TOOL_TIMEOUT
         ).decode()

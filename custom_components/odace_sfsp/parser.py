@@ -14,14 +14,14 @@ Le parseur peut être utilisé de deux façons :
   ``BluetoothServiceInfoBleak`` avec ``manufacturer_data[0x02B6]``.
 
 Les deux fonctions retournent le même dictionnaire normalisé si la trame est
-reconnue, sinon ``None``. Elles produisent également un log de trace au
-format Jeedom (``This is a DCL with UUID ... state is ON ...``) via le logger
-``custom_components.beagle.parser``.
+reconnue, sinon ``None``.
 """
 from __future__ import annotations
 
 import logging
 from typing import Any, Dict, Optional
+
+from .const import SCENE_SOURCE_MODELS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,6 +48,23 @@ class DedupeState:
             for uuid in list(self.last_event)[: _DEDUPE_MAX_SIZE // 2]:
                 self.forget(uuid)
 
+    def is_duplicate(self, uuid: str, trame: str, model: str, data: Dict[str, Any]) -> bool:
+        """Écarte une trame déjà traitée, et mémorise les autres.
+
+        Doublon : même trame que la précédente (octet de répétition mis à part) ou,
+        sauf pour un interrupteur, mêmes données. Un binding n'est jamais écarté.
+        """
+        cleaned = trame[0:30] + "00" + trame[32:]
+        same_frame = self.last_event.get(uuid) == cleaned
+        self.last_event[uuid] = cleaned
+        if data.get("type") != "binding" and (
+            same_frame or (model != "switch" and self.last_data.get(uuid) == data)
+        ):
+            return True
+        self.last_data[uuid] = data
+        self.trim()
+        return False
+
     def forget(self, uuid: str) -> None:
         """Oublie la dernière trame mémorisée pour ``uuid``.
 
@@ -58,13 +75,37 @@ class DedupeState:
         self.last_event.pop(uuid, None)
         self.last_data.pop(uuid, None)
 
-    def clear(self) -> None:
-        self.last_event.clear()
-        self.last_data.clear()
 
+# Modèle et premier chiffre du champ « cf » pour chaque type de trame
+_TYPES = {
+    "8e44": ("switch", "0"),
+    "9844": ("dcl", "1"),
+    "9244": ("generic", "2"),
+    "8f44": ("shutter", "3"),
+    "9044": ("plug", "4"),
+}
 
-# Mémoire utilisée quand l'appelant n'en fournit pas (script de validation)
-_default_dedupe = DedupeState()
+# État annoncé par un module marche/arrêt, et par un volet en fin de course
+_ON_OFF = {"00": ("0", "Eteint"), "01": ("1", "Allumé")}
+_END_STOPS = {"00": (100, "Ouvert"), "01": (0, "Fermé")}
+_MOVES = {"05": "Ouverture", "06": "Fermeture", "07": "Arrêté"}
+
+# Réponse d'un module à une trame d'association
+_PAIR_REPLIES = {"10": "denied", "11": "ok", "12": "paired", "13": "unpaired"}
+
+_SWITCH_ACTIONS = {
+    "00": ("0", "Off"),
+    "01": ("1", "On"),
+    "02": ("2", "Toggle"),
+    "03": ("3", "Dim Up"),
+    "04": ("4", "Dim Down"),
+    "05": ("5", "Haut"),
+    "06": ("6", "Bas"),
+    "07": ("7", "Stop"),
+    "08": ("8", "Scene User"),
+    "09": ("9", "Scene In"),
+    "0a": ("10", "Scene Out"),
+}
 
 
 def _reconstruct_full_trame(mfg_hex: str) -> str:
@@ -91,331 +132,77 @@ def parse_trame(
 ) -> Optional[Dict[str, Any]]:
     """Parse une trame advertising complète (même logique que Jeedom).
 
-    ``dedupe`` : mémoire anti-doublons de la passerelle qui reçoit la trame.
+    ``dedupe`` : mémoire anti-doublons de la passerelle qui reçoit la trame. Sans
+    elle, aucun doublon n'est écarté.
     """
-    if dedupe is None:
-        dedupe = _default_dedupe
-    try:
-        trame = trame.lower()
-        if trame[0:14] not in ("0201041bffb602", "0201061bffb602"):
-            return None
-
-        datatrame = trame[22:]
-        uuid = datatrame[2:8]
-        # Normalisation : on neutralise l'octet de répétition pour la
-        # déduplication (globals.lastevent = cleanedtrame).
-        cleaned = trame[0:30] + "00" + trame[32:]
-        ignore = dedupe.last_event.get(uuid) == cleaned
-        dedupe.last_event[uuid] = cleaned
-
-        result: Dict[str, Any] = {
-            "mac": mac,
-            "uuid": uuid,
-            "data": {},
-        }
-        string = "Beagle found "
-        dtype = trame[14:18]
-        cf = datatrame[:2]
-
-        # Bit de répétition (octet 30:32)
-        repetition_bits = bin(int(trame[30:32], 16))[2:].rjust(8, "0")
-        repeat = False
-        if repetition_bits[1:2] == "0" and repetition_bits[2:4] != "00":
-            repeat = True
-        elif repetition_bits[1:2] == "1" and repetition_bits[2:4] != "11":
-            repeat = True
-        if repeat:
-            string += " (repeated data) "
-
-        if dtype == "8e44":
-            string = _parse_switch(trame, cf, uuid, string, result)
-        elif dtype == "9844":
-            string = _parse_dcl(trame, cf, uuid, string, result)
-        elif dtype == "8f44":
-            string = _parse_shutter(trame, cf, uuid, string, result)
-        elif dtype == "9244":
-            string = _parse_generic(trame, cf, uuid, string, result)
-        elif dtype == "9044":
-            string = _parse_plug(trame, cf, uuid, string, result)
-        elif dtype == "a244":
-            # Trame émise par HA (type gateway/contrôleur) captée en retour par
-            # le bluetooth_proxy ESPHome — boucle de feedback normale, ignorer
-            # silencieusement.
-            return None
-        else:
-            _LOGGER.debug("Unknown type %s", dtype)
-            return None
-
-        # Doublon strict : mêmes données qu'avant, et ce n'est pas un binding
-        data = result["data"]
-        if ignore and data.get("type") != "binding":
-            return None
-        if (
-            result.get("model") != "switch"
-            and data.get("type") != "binding"
-            and dedupe.last_data.get(uuid) == data
-        ):
-            return None
-        dedupe.last_data[uuid] = dict(data)
-        dedupe.trim()
-
-        _LOGGER.debug(trame)
-        _LOGGER.debug(string)
-        return result
-    except Exception as err:  # pragma: no cover - parité avec Jeedom
-        _LOGGER.debug("parse error: %s", err)
+    trame = trame.lower()
+    if trame[0:14] not in ("0201041bffb602", "0201061bffb602"):
         return None
+    if trame[14:18] not in _TYPES:
+        # Dont « a244 » : nos propres trames, captées en retour par un proxy ESPHome
+        return None
+    model, family = _TYPES[trame[14:18]]
+    uuid = trame[24:30]
+    try:
+        data = _parse_data(trame, model, family)
+    except ValueError:
+        _LOGGER.debug("Trame illisible : %s", trame)
+        return None
+    if dedupe is not None and dedupe.is_duplicate(uuid, trame, model, data):
+        return None
+    _LOGGER.debug(trame)
+    return {"mac": mac, "uuid": uuid, "model": model, "data": data}
 
 
-# ---------------------------------------------------------------------------
-# Handlers par type
-# ---------------------------------------------------------------------------
-
-def _parse_switch(trame: str, cf: str, uuid: str, string: str, result: dict) -> str:
-    result["model"] = "switch"
-    string += f"This is a switch with UUID {uuid}"
-    data = result["data"]
-    if cf == "00":
-        data["type"] = "advertisement"
-        string += " advertisement"
-        data["firmware"] = trame[34:40]
-        actions = {
-            "00": ("0", "Off", "off"),
-            "01": ("1", "On", "on"),
-            "02": ("2", "Toggle", "toggle"),
-            "03": ("3", "Dim Up", "dim up"),
-            "04": ("4", "Dim Down", "dim down"),
-            "05": ("5", "Haut", "up"),
-            "06": ("6", "Bas", "down"),
-            "07": ("7", "Stop", "stop"),
-            "08": ("8", "Scene User", "scene user"),
-            "09": ("9", "Scene In", "scene in"),
-            "0a": ("10", "Scene Out", "scene out"),
-        }
-        code = trame[32:34]
-        if code in actions:
-            value, label, action = actions[code]
-            data["value"] = value
-            data["label"] = label
-            string += f" action is {action}"
-    elif cf == "01":
-        data["type"] = "binding"
-        string += " binding"
-    return string
+def _parse_data(trame: str, model: str, family: str) -> Dict[str, Any]:
+    """Contenu de la trame. Vide si le champ « cf » n'est pas celui du modèle."""
+    if len(trame) < 32:
+        raise ValueError("trame trop courte")
+    if trame[22] != family:
+        return {}
+    kind, code = trame[23], trame[32:34]
+    if kind == "1":
+        return {"type": "binding"}
+    if kind == "0":
+        if model == "switch":
+            return _parse_switch(trame, code)
+        return _parse_state(trame, code, is_shutter=model == "shutter")
+    if model in SCENE_SOURCE_MODELS:
+        if kind == "b":
+            return {"type": "group", "groups": [trame[38:46], trame[46:54]]}
+        if kind in "cd":
+            return {
+                "type": "scene",
+                "subtype": "custom" if kind == "c" else "schneider",
+                "scenes": [trame[38:46], trame[46:54], trame[54:62]],
+            }
+    return {}
 
 
-def _parse_dcl(trame: str, cf: str, uuid: str, string: str, result: dict) -> str:
-    result["model"] = "dcl"
-    string += f"This is a DCL with UUID {uuid}"
-    data = result["data"]
-    if cf == "10":
-        data["type"] = "advertisement"
-        string += " advertisement"
-        data["firmware"] = trame[58:62]
-        state_code = trame[32:34]
-        if state_code == "01":
-            data["value"], data["label"] = "1", "Allumé"
-            string += " state is ON"
-        elif state_code == "00":
-            data["value"], data["label"] = "0", "Eteint"
-            string += " state is OFF"
-        elif state_code == "10":
-            data["paired"] = "denied"
-            string += " pairing denied"
-        elif state_code == "11":
-            data["paired"] = "ok"
-            string += " pairing ok"
-        elif state_code == "12":
-            data["paired"] = "paired"
-            string += " paired"
-        elif state_code == "13":
-            data["paired"] = "unpaired"
-            string += " unpaired"
-        string = _parse_groups(trame, string, data, offset=36)
-    elif cf == "11":
-        data["type"] = "binding"
-        string += " binding"
-    elif cf == "1b":
-        data["type"] = "group"
-        data["groups"] = [trame[38:46], trame[46:54]]
-        string += f" group {data['groups']}"
-    elif cf in ("1c", "1d"):
-        data["type"] = "scene"
-        data["subtype"] = "custom" if cf == "1c" else "schneider"
-        data["scenes"] = [trame[38:46], trame[46:54], trame[54:62]]
-        string += f" {data['subtype']}scene {data['scenes']}"
-    return string
+def _parse_switch(trame: str, code: str) -> Dict[str, Any]:
+    data = {"type": "advertisement", "firmware": trame[34:40]}
+    if code in _SWITCH_ACTIONS:
+        data["value"], data["label"] = _SWITCH_ACTIONS[code]
+    return data
 
 
-def _parse_generic(trame: str, cf: str, uuid: str, string: str, result: dict) -> str:
-    result["model"] = "generic"
-    string += f"This is a Generic with UUID {uuid}"
-    data = result["data"]
-    if cf == "20":
-        data["type"] = "advertisement"
-        string += " advertisement"
-        data["firmware"] = trame[58:62]
-        state_code = trame[32:34]
-        if state_code == "01":
-            data["value"], data["label"] = "1", "Allumé"
-        elif state_code == "00":
-            data["value"], data["label"] = "0", "Eteint"
-        elif state_code == "10":
-            data["paired"] = "denied"
-            string += " pairing denied"
-        elif state_code == "11":
-            data["paired"] = "ok"
-            string += " pairing ok"
-        elif state_code == "12":
-            data["paired"] = "paired"
-            string += " paired"
-        elif state_code == "13":
-            data["paired"] = "unpaired"
-            string += " unpaired"
-        string = _parse_groups(trame, string, data, offset=36)
-    elif cf == "21":
-        data["type"] = "binding"
-        string += " binding"
-    elif cf == "2b":
-        data["type"] = "group"
-        data["groups"] = [trame[38:46], trame[46:54]]
-        string += f" group {data['groups']}"
-    elif cf in ("2c", "2d"):
-        data["type"] = "scene"
-        data["subtype"] = "custom" if cf == "2c" else "schneider"
-        data["scenes"] = [trame[38:46], trame[46:54], trame[54:62]]
-        string += f" {data['subtype']}scene {data['scenes']}"
-    return string
-
-
-def _parse_shutter(trame: str, cf: str, uuid: str, string: str, result: dict) -> str:
-    result["model"] = "shutter"
-    string += f"This is a Shutter with UUID {uuid}"
-    data = result["data"]
-    if cf == "30":
-        data["type"] = "advertisement"
-        string += " advertisement"
-        data["firmware"] = trame[58:62]
-        code = trame[32:34]
-        if code == "00":
-            data["value"], data["label"] = 100, "Ouvert"
-            string += " state is OPEN"
-        elif code == "01":
-            data["value"], data["label"] = 0, "Fermé"
-            string += " state is CLOSED"
-        elif code in ("05", "06", "07"):
-            raw = int(trame[44:46], 16)
-            # 0xFF = position inconnue (module non calibré)
-            position = max(0, min(100, 100 - raw)) if raw != 0xFF else None
-            label = {"05": "Ouverture", "06": "Fermeture", "07": "Arrêté"}[code]
-            data["label"] = label
-            if position is not None:
-                data["value"] = position
-                string += f" state is {label} position={position}"
-            else:
-                string += f" state is {label} position=unknown"
-        elif code == "10":
-            data["paired"] = "denied"
-            string += " pairing denied"
-        elif code == "11":
-            data["paired"] = "ok"
-            string += " pairing ok"
-        elif code == "12":
-            data["paired"] = "paired"
-            string += " paired"
-        elif code == "13":
-            data["paired"] = "unpaired"
-            string += " unpaired"
-        # Groupes (parité Jeedom)
-        data["groups"] = {}
-        group1uuid = trame[36:44]
-        data["groups"][group1uuid] = {"data": {}}
-        g1state = trame[44:46]
-        if g1state == "00":
-            data["groups"][group1uuid]["data"] = {"value": 100, "label": "Ouvert"}
-        elif g1state == "01":
-            data["groups"][group1uuid]["data"] = {"value": 0, "label": "Fermé"}
-        string += f" group1:{group1uuid}"
-        group2uuid = trame[46:54]
-        data["groups"][group2uuid] = {"data": {}}
-        g2state = trame[54:56]
-        if g2state == "00":
-            data["groups"][group2uuid]["data"] = {"value": 100, "label": "Ouvert"}
-        elif g2state == "01":
-            data["groups"][group2uuid]["data"] = {"value": 0, "label": "Fermé"}
-        string += f" group2:{group2uuid}"
-    elif cf == "31":
-        data["type"] = "binding"
-        string += " binding"
-    elif cf == "3b":
-        data["type"] = "group"
-        data["groups"] = [trame[38:46], trame[46:54]]
-        string += f" group {data['groups']}"
-    elif cf in ("3c", "3d"):
-        data["type"] = "scene"
-        data["subtype"] = "custom" if cf == "3c" else "schneider"
-        data["scenes"] = [trame[38:46], trame[46:54], trame[54:62]]
-        string += f" {data['subtype']}scene {data['scenes']}"
-    return string
-
-
-def _parse_plug(trame: str, cf: str, uuid: str, string: str, result: dict) -> str:
-    """Prise Odace SFSP (type 9044) — même structure que DCL (on/off + groupes).
-
-    cf 40 = advertisement, cf 41 = binding.
-    """
-    result["model"] = "plug"
-    string += f"This is a Plug with UUID {uuid}"
-    data = result["data"]
-    if cf == "40":
-        data["type"] = "advertisement"
-        string += " advertisement"
-        data["firmware"] = trame[58:62]
-        state_code = trame[32:34]
-        if state_code == "01":
-            data["value"], data["label"] = "1", "Allumé"
-            string += " state is ON"
-        elif state_code == "00":
-            data["value"], data["label"] = "0", "Eteint"
-            string += " state is OFF"
-        elif state_code == "10":
-            data["paired"] = "denied"
-            string += " pairing denied"
-        elif state_code == "11":
-            data["paired"] = "ok"
-            string += " pairing ok"
-        elif state_code == "12":
-            data["paired"] = "paired"
-            string += " paired"
-        elif state_code == "13":
-            data["paired"] = "unpaired"
-            string += " unpaired"
-        string = _parse_groups(trame, string, data, offset=36)
-    elif cf == "41":
-        data["type"] = "binding"
-        string += " binding"
-    return string
-
-
-def _parse_groups(trame: str, string: str, data: dict, offset: int) -> str:
-    """Parse deux groupes dcl/generic (8 hex chars uuid + 2 hex chars state)."""
+def _parse_state(trame: str, code: str, is_shutter: bool) -> Dict[str, Any]:
+    """État d'un module commandable, ou sa réponse à une trame d'association."""
+    states = _END_STOPS if is_shutter else _ON_OFF
+    data: Dict[str, Any] = {"type": "advertisement", "firmware": trame[58:62]}
+    if code in states:
+        data["value"], data["label"] = states[code]
+    elif code in _PAIR_REPLIES:
+        data["paired"] = _PAIR_REPLIES[code]
+    elif is_shutter and code in _MOVES:
+        data["label"] = _MOVES[code]
+        closed = int(trame[44:46], 16)  # pourcentage de fermeture
+        if closed != 0xFF:  # position inconnue (module non calibré)
+            data["value"] = max(0, min(100, 100 - closed))
+    # Deux groupes : 4 octets d'identifiant et 1 octet d'état
     data["groups"] = {}
-    g1_uuid = trame[offset : offset + 8]
-    g1_state = trame[offset + 8 : offset + 10]
-    g2_uuid = trame[offset + 10 : offset + 18]
-    g2_state = trame[offset + 18 : offset + 20]
-
-    for guuid, gstate in ((g1_uuid, g1_state), (g2_uuid, g2_state)):
-        entry = {"data": {}}
-        if gstate == "01":
-            entry["data"]["value"], entry["data"]["label"] = "1", "Allumé"
-        elif gstate == "00":
-            entry["data"]["value"], entry["data"]["label"] = "0", "Eteint"
-        data["groups"][guuid] = entry
-    string += f" group1 : {g1_uuid} group2 : {g2_uuid}"
-    return string
-
-
-def reset_dedupe() -> None:
-    """Remise à zéro de la mémoire anti-doublons par défaut (utile pour les tests)."""
-    _default_dedupe.clear()
+    for start in (36, 46):
+        group, state = trame[start : start + 8], trame[start + 8 : start + 10]
+        value = dict(zip(("value", "label"), states.get(state, ())))
+        data["groups"][group] = {"data": value}
+    return data

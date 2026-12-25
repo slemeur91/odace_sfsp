@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import secrets
 from typing import Any, Dict
@@ -43,7 +44,9 @@ from homeassistant.helpers.selector import (
 from homeassistant.const import CONF_MAC
 from homeassistant.data_entry_flow import FlowResult
 
-from .sender import read_controller_mac
+from .coordinator import OdaceSFSPCoordinator
+from .mgmt import controller_info
+from .sender import esphome_service_prefixes, hci_index_from_name, read_controller_mac
 from .const import (
     CONF_ADAPTER_MAC,
     CONF_DEVICES,
@@ -66,6 +69,7 @@ from .const import (
     HCI_METHOD_HCITOOL,
     HCI_METHODS,
     MODEL_SCENE,
+    NULL_MAC,
     PAIRABLE_MODELS,
     SCENE_SOURCE_MODELS,
     SEND_MODE_ESPHOME_API,
@@ -81,7 +85,6 @@ _UUID_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
 _SCENE_UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}$")
 # Clé Jeedom : 12 octets, soit 24 caractères hexadécimaux (complète la clé AES-128)
 _KEY_RE  = re.compile(r"^[0-9A-Fa-f]{24}$")
-_NULL_MAC = "00:00:00:00:00:00"
 
 _UUID_FORMAT_LOGS  = "logs"
 _UUID_FORMAT_LABEL = "label"
@@ -140,16 +143,14 @@ def _read_adapter_mac(hci_name: str) -> str | None:
     mac = read_controller_mac(hci_name)
     if mac is not None:
         return mac.upper()
-    from .mgmt import controller_info  # noqa: PLC0415
-    from .sender import hci_index_from_name  # noqa: PLC0415
     info = controller_info(hci_index_from_name(hci_name))
     if info is None:
         return None
     # {} : contrôleur non configuré, c'est-à-dire une interface fantôme
-    return (info.get("address") or _NULL_MAC).upper()
+    return (info.get("address") or NULL_MAC).upper()
 
 
-def _scan_sysfs_adapters() -> Dict[str, str]:
+def _scan_sysfs_adapters() -> Dict[str, str | None]:
     """Énumère les interfaces HCI et leur adresse MAC : {nom: MAC ou None}.
 
     Appelée via async_add_executor_job → les appels bloquants sont autorisés.
@@ -157,7 +158,6 @@ def _scan_sysfs_adapters() -> Dict[str, str]:
     Le noyau ne publie pas l'adresse dans sysfs : elle est lue par hciconfig ou
     par le canal de gestion. Une interface fantôme a l'adresse « 00:00:00:00:00:00 ».
     """
-    import os
     result: Dict[str, str | None] = {}
     try:
         for name in sorted(os.listdir("/sys/class/bluetooth/")):
@@ -171,7 +171,7 @@ def _scan_sysfs_adapters() -> Dict[str, str]:
 
 def _is_ghost(mac: str | None) -> bool:
     """Interface fantôme : adresse nulle (une adresse illisible n'est pas jugée)."""
-    return mac is not None and mac.upper() in ("", _NULL_MAC)
+    return mac is not None and mac.upper() in ("", NULL_MAC)
 
 
 def _guess_esphome_bt_mac(hass, entry_id: str) -> str:
@@ -188,11 +188,11 @@ def _guess_esphome_bt_mac(hass, entry_id: str) -> str:
             return ""
 
         bt_mac = getattr(device_info, "bluetooth_mac_address", None) or ""
-        if bt_mac and bt_mac not in ("", "00:00:00:00:00:00"):
+        if bt_mac and bt_mac not in ("", NULL_MAC):
             return bt_mac.upper()
 
         wifi_mac = getattr(device_info, "mac_address", None) or ""
-        if wifi_mac and wifi_mac not in ("", "00:00:00:00:00:00"):
+        if wifi_mac and wifi_mac not in ("", NULL_MAC):
             mac_int = int(wifi_mac.replace(":", ""), 16)
             bt_int  = mac_int + 2
             return ":".join(f"{(bt_int >> (8 * i)) & 0xFF:02X}" for i in range(5, -1, -1))
@@ -205,17 +205,23 @@ def _list_esphome_entries(hass) -> Dict[str, str]:
     return {e.entry_id: e.title for e in hass.config_entries.async_entries("esphome")}
 
 
+def _describe_esphome_entries(hass, entries: Dict[str, str]) -> tuple[Dict[str, str], Dict[str, str]]:
+    """Libellés proposés et MAC Bluetooth des ESP32 : ({entry_id: libellé}, {entry_id: MAC})."""
+    macs = {entry_id: _guess_esphome_bt_mac(hass, entry_id) for entry_id in entries}
+    labels = {entry_id: f"{title} — BT: {macs[entry_id] or '?'}" for entry_id, title in entries.items()}
+    return labels, macs
+
+
 def _list_esphome_services(hass, entry_id: str) -> Dict[str, str]:
     entry = hass.config_entries.async_get_entry(entry_id)
     if entry is None:
         return {}
-    prefix = entry.title.lower().replace(" ", "_").replace("-", "_") + "_"
-    services: Dict[str, str] = {}
-    for svc in hass.services.async_services().get("esphome", {}):
-        if svc.startswith(prefix):
-            short = svc[len(prefix):]
-            services[short] = short
-    return services
+    actions = hass.services.async_services().get("esphome", {})
+    for prefix in esphome_service_prefixes(entry):
+        services = {a[len(prefix):]: a[len(prefix):] for a in actions if a.startswith(prefix)}
+        if services:
+            return services
+    return {}
 
 
 async def _list_hci_adapters(hass) -> tuple[Dict[str, str], Dict[str, str | None], str]:
@@ -269,7 +275,7 @@ class OdaceSFSPConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # Interface fantôme : les trames seraient signées avec une MAC nulle
                 errors[CONF_HCI] = "ghost_adapter"
         if user_input is not None and not errors:
-            mac = mac or "00:00:00:00:00:00"
+            mac = mac or NULL_MAC
             await self.async_set_unique_id(f"odace_sfsp-{mac}")
             self._abort_if_unique_id_configured()
             return self.async_create_entry(
@@ -278,7 +284,7 @@ class OdaceSFSPConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_SEND_MODE: SEND_MODE_HCI,
                     CONF_HCI: hci_name,
                     CONF_MAC: mac,
-                    CONF_ADAPTER_MAC: "" if mac == _NULL_MAC else mac,
+                    CONF_ADAPTER_MAC: "" if mac == NULL_MAC else mac,
                     CONF_JEEDOM_KEY: secrets.token_hex(12),
                     CONF_DEVICES: {},
                 },
@@ -315,12 +321,7 @@ class OdaceSFSPConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not esphome_entries:
             return self.async_abort(reason="no_esphome_device")
 
-        esphome_labels: Dict[str, str] = {}
-        esphome_macs:   Dict[str, str] = {}
-        for eid, title in esphome_entries.items():
-            mac = _guess_esphome_bt_mac(self.hass, eid)
-            esphome_macs[eid] = mac
-            esphome_labels[eid] = f"{title} — BT: {mac or '?'}"
+        esphome_labels, esphome_macs = _describe_esphome_entries(self.hass, esphome_entries)
 
         default_entry = next(iter(esphome_entries))
 
@@ -397,6 +398,18 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
         self._unpair_task: asyncio.Task | None = None
         self._unpair_name: str = ""
 
+    @property
+    def _coord(self) -> OdaceSFSPCoordinator:
+        return self.hass.data[DOMAIN][self.entry.entry_id]
+
+    def _module_choices(self, models=SUPPORTED_MODELS) -> Dict[str, str]:
+        """Modules enregistrés des modèles donnés : {UUID: libellé}."""
+        return {
+            uid: f"{d.get('name', '?')} [{d.get('model', '?')}]"
+            for uid, d in self._coord.devices.items()
+            if d.get("model") in models
+        }
+
     # ------------------------------------------------------------------
     # Menu principal
     # ------------------------------------------------------------------
@@ -430,123 +443,124 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
         self, user_input: Dict[str, Any] | None = None
     ) -> FlowResult:
         send_mode = self.entry.data.get(CONF_SEND_MODE, SEND_MODE_HCI)
-        errors: Dict[str, str] = {}
-
-        # Branche MQTT conservée pour les installations existantes uniquement.
-        # Aucune nouvelle installation MQTT n'est possible depuis le config flow v2.
         if send_mode == SEND_MODE_MQTT:
-            current_mac   = self.entry.data.get(CONF_MAC, "")
-            current_topic = self.entry.data.get(CONF_MQTT_TOPIC, DEFAULT_MQTT_TOPIC)
-            if user_input is not None:
-                esp32_mac = user_input[CONF_MAC].upper().strip()
-                if not _is_valid_mac(esp32_mac):
-                    errors[CONF_MAC] = "invalid_mac"
-                if not errors:
-                    self.hass.config_entries.async_update_entry(
-                        self.entry,
-                        data={**self.entry.data, CONF_MAC: esp32_mac, CONF_MQTT_TOPIC: user_input[CONF_MQTT_TOPIC].strip()},
-                    )
-                    return self.async_create_entry(title="", data={})
-            return self.async_show_form(
-                step_id="network",
-                data_schema=vol.Schema(
-                    {vol.Required(CONF_MAC, default=current_mac): str, vol.Required(CONF_MQTT_TOPIC, default=current_topic): str}
-                ),
-                errors=errors,
-            )
+            return await self._async_network_mqtt(user_input)
+        if send_mode == SEND_MODE_ESPHOME_API:
+            return await self._async_network_esphome(user_input)
+        return await self._async_network_hci(user_input)
 
-        elif send_mode == SEND_MODE_ESPHOME_API:
-            esphome_entries = _list_esphome_entries(self.hass)
-            if not esphome_entries:
-                return self.async_abort(reason="no_esphome_device")
-            current_entry_id = self.entry.data.get(CONF_ESPHOME_ENTRY_ID, "")
-            current_service  = self.entry.data.get(CONF_ESPHOME_SERVICE, DEFAULT_ESPHOME_SERVICE)
-            default_entry    = current_entry_id if current_entry_id in esphome_entries else next(iter(esphome_entries))
-
-            esphome_labels: Dict[str, str] = {}
-            esphome_macs:   Dict[str, str] = {}
-            for eid, title in esphome_entries.items():
-                mac = _guess_esphome_bt_mac(self.hass, eid)
-                esphome_macs[eid] = mac
-                esphome_labels[eid] = f"{title} — BT: {mac or '?'}"
-
-            available_services = _list_esphome_services(self.hass, default_entry)
-
-            if user_input is not None:
-                entry_id  = user_input[CONF_ESPHOME_ENTRY_ID]
-                service   = user_input.get(CONF_ESPHOME_SERVICE, "").strip()
-                # La MAC de signature déjà enregistrée est conservée (les modules ont
-                # été associés avec elle) ; la MAC auto-détectée ne sert que si aucune
-                # n'est encore connue.
-                esp32_mac = self.entry.data.get(CONF_MAC, "")
-                if esp32_mac in ("", _NULL_MAC):
-                    esp32_mac = esphome_macs.get(entry_id, "")
-                if not service:
-                    errors[CONF_ESPHOME_SERVICE] = "invalid_service"
-                if not errors:
-                    self.hass.config_entries.async_update_entry(
-                        self.entry,
-                        data={
-                            **self.entry.data,
-                            CONF_ESPHOME_ENTRY_ID: entry_id,
-                            CONF_ESPHOME_SERVICE:  service,
-                            CONF_ESPHOME_REPEAT:   user_input.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT),
-                            CONF_MAC:              esp32_mac,
-                        },
-                    )
-                    return self.async_create_entry(title="", data={})
-
-            network_schema: Dict[Any, Any] = {
-                vol.Required(CONF_ESPHOME_ENTRY_ID, default=default_entry): vol.In(esphome_labels),
-            }
-            if available_services:
-                default_svc = current_service if current_service in available_services else next(iter(available_services))
-                network_schema[vol.Required(CONF_ESPHOME_SERVICE, default=default_svc)] = vol.In(available_services)
-            else:
-                network_schema[vol.Required(CONF_ESPHOME_SERVICE, default=current_service)] = str
-            network_schema[
-                vol.Required(
-                    CONF_ESPHOME_REPEAT,
-                    default=self.entry.data.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT),
-                )
-            ] = vol.All(vol.Coerce(int), vol.Range(min=1, max=10))
-
-            return self.async_show_form(
-                step_id="network",
-                data_schema=vol.Schema(network_schema),
-                errors=errors,
-            )
-
-        else:  # HCI
-            adapters, _macs, default_hci = await _list_hci_adapters(self.hass)
-            current_hci = self.entry.data.get(CONF_HCI, DEFAULT_HCI)
-            if current_hci not in adapters or _is_ghost(_macs.get(current_hci)):
-                current_hci = default_hci
-            if user_input is not None:
-                hci_name = user_input[CONF_HCI]
-                mac = await self.hass.async_add_executor_job(_read_adapter_mac, hci_name)
-                if _is_ghost(mac):
-                    errors[CONF_HCI] = "ghost_adapter"
-            if user_input is not None and not errors:
-                # La MAC de signature (CONF_MAC) est celle avec laquelle les modules
-                # ont été associés : elle n'est pas remplacée par celle du nouvel
-                # adaptateur, sinon tous les modules seraient à réassocier. Elle se
-                # modifie dans Paramètres avancés. Seule une MAC encore nulle est
-                # initialisée ici.
-                new_data = {**self.entry.data, CONF_HCI: hci_name, CONF_ADAPTER_MAC: mac or ""}
-                if self.entry.data.get(CONF_MAC, _NULL_MAC) in ("", _NULL_MAC) and mac:
-                    new_data[CONF_MAC] = mac
+    async def _async_network_mqtt(self, user_input: Dict[str, Any] | None) -> FlowResult:
+        """Conservé pour les installations existantes : MQTT n'est plus proposé à l'ajout."""
+        errors: Dict[str, str] = {}
+        current_mac   = self.entry.data.get(CONF_MAC, "")
+        current_topic = self.entry.data.get(CONF_MQTT_TOPIC, DEFAULT_MQTT_TOPIC)
+        if user_input is not None:
+            esp32_mac = user_input[CONF_MAC].upper().strip()
+            if not _is_valid_mac(esp32_mac):
+                errors[CONF_MAC] = "invalid_mac"
+            if not errors:
                 self.hass.config_entries.async_update_entry(
                     self.entry,
-                    title=f"Odace SFSP ({hci_name})",
-                    data=new_data,
+                    data={**self.entry.data, CONF_MAC: esp32_mac, CONF_MQTT_TOPIC: user_input[CONF_MQTT_TOPIC].strip()},
                 )
                 return self.async_create_entry(title="", data={})
-            return self.async_show_form(
-                step_id="network",
-                data_schema=vol.Schema({vol.Required(CONF_HCI, default=current_hci): vol.In(adapters)}),
-                errors=errors,
+        return self.async_show_form(
+            step_id="network",
+            data_schema=vol.Schema(
+                {vol.Required(CONF_MAC, default=current_mac): str, vol.Required(CONF_MQTT_TOPIC, default=current_topic): str}
+            ),
+            errors=errors,
+        )
+
+    async def _async_network_esphome(self, user_input: Dict[str, Any] | None) -> FlowResult:
+        errors: Dict[str, str] = {}
+        esphome_entries = _list_esphome_entries(self.hass)
+        if not esphome_entries:
+            return self.async_abort(reason="no_esphome_device")
+        current_entry_id = self.entry.data.get(CONF_ESPHOME_ENTRY_ID, "")
+        current_service  = self.entry.data.get(CONF_ESPHOME_SERVICE, DEFAULT_ESPHOME_SERVICE)
+        default_entry    = current_entry_id if current_entry_id in esphome_entries else next(iter(esphome_entries))
+
+        esphome_labels, esphome_macs = _describe_esphome_entries(self.hass, esphome_entries)
+
+        available_services = _list_esphome_services(self.hass, default_entry)
+
+        if user_input is not None:
+            entry_id  = user_input[CONF_ESPHOME_ENTRY_ID]
+            service   = user_input.get(CONF_ESPHOME_SERVICE, "").strip()
+            # La MAC de signature déjà enregistrée est conservée (les modules ont
+            # été associés avec elle) ; la MAC auto-détectée ne sert que si aucune
+            # n'est encore connue.
+            esp32_mac = self.entry.data.get(CONF_MAC, "")
+            if esp32_mac in ("", NULL_MAC):
+                esp32_mac = esphome_macs.get(entry_id, "")
+            if not service:
+                errors[CONF_ESPHOME_SERVICE] = "invalid_service"
+            if not errors:
+                self.hass.config_entries.async_update_entry(
+                    self.entry,
+                    data={
+                        **self.entry.data,
+                        CONF_ESPHOME_ENTRY_ID: entry_id,
+                        CONF_ESPHOME_SERVICE:  service,
+                        CONF_ESPHOME_REPEAT:   user_input.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT),
+                        CONF_MAC:              esp32_mac,
+                    },
+                )
+                return self.async_create_entry(title="", data={})
+
+        network_schema: Dict[Any, Any] = {
+            vol.Required(CONF_ESPHOME_ENTRY_ID, default=default_entry): vol.In(esphome_labels),
+        }
+        if available_services:
+            default_svc = current_service if current_service in available_services else next(iter(available_services))
+            network_schema[vol.Required(CONF_ESPHOME_SERVICE, default=default_svc)] = vol.In(available_services)
+        else:
+            network_schema[vol.Required(CONF_ESPHOME_SERVICE, default=current_service)] = str
+        network_schema[
+            vol.Required(
+                CONF_ESPHOME_REPEAT,
+                default=self.entry.data.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT),
             )
+        ] = vol.All(vol.Coerce(int), vol.Range(min=1, max=10))
+
+        return self.async_show_form(
+            step_id="network",
+            data_schema=vol.Schema(network_schema),
+            errors=errors,
+        )
+
+    async def _async_network_hci(self, user_input: Dict[str, Any] | None) -> FlowResult:
+        errors: Dict[str, str] = {}
+        adapters, _macs, default_hci = await _list_hci_adapters(self.hass)
+        current_hci = self.entry.data.get(CONF_HCI, DEFAULT_HCI)
+        if current_hci not in adapters or _is_ghost(_macs.get(current_hci)):
+            current_hci = default_hci
+        if user_input is not None:
+            hci_name = user_input[CONF_HCI]
+            mac = await self.hass.async_add_executor_job(_read_adapter_mac, hci_name)
+            if _is_ghost(mac):
+                errors[CONF_HCI] = "ghost_adapter"
+        if user_input is not None and not errors:
+            # La MAC de signature (CONF_MAC) est celle avec laquelle les modules
+            # ont été associés : elle n'est pas remplacée par celle du nouvel
+            # adaptateur, sinon tous les modules seraient à réassocier. Elle se
+            # modifie dans Paramètres avancés. Seule une MAC encore nulle est
+            # initialisée ici.
+            new_data = {**self.entry.data, CONF_HCI: hci_name, CONF_ADAPTER_MAC: mac or ""}
+            if self.entry.data.get(CONF_MAC, NULL_MAC) in ("", NULL_MAC) and mac:
+                new_data[CONF_MAC] = mac
+            self.hass.config_entries.async_update_entry(
+                self.entry,
+                title=f"Odace SFSP ({hci_name})",
+                data=new_data,
+            )
+            return self.async_create_entry(title="", data={})
+        return self.async_show_form(
+            step_id="network",
+            data_schema=vol.Schema({vol.Required(CONF_HCI, default=current_hci): vol.In(adapters)}),
+            errors=errors,
+        )
 
     # ------------------------------------------------------------------
     # Paramètres avancés : menu avec sous-étapes
@@ -564,7 +578,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Clé Jeedom + MAC contrôleur."""
         current_key = self.entry.data.get(CONF_JEEDOM_KEY, "")
-        current_mac = self.entry.data.get(CONF_MAC, "00:00:00:00:00:00")
+        current_mac = self.entry.data.get(CONF_MAC, NULL_MAC)
         # Méthode d'émission : réglage propre au mode contrôleur Bluetooth local
         is_hci = self.entry.data.get(CONF_SEND_MODE, SEND_MODE_HCI) == SEND_MODE_HCI
         current_method = self.entry.data.get(CONF_HCI_METHOD, HCI_METHOD_HCITOOL)
@@ -625,7 +639,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
             ...
           }
         """
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
+        coord = self._coord
         errors: Dict[str, str] = {}
 
         # Construit le JSON d'export — une entrée par ligne, sans accolades externes
@@ -709,7 +723,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
                     if not name:
                         name = f"Odace SFSP {model} {uuid}"
 
-                    if uuid in coord.devices:
+                    if uuid in coord.devices or coord.is_known_elsewhere(uuid):
                         skipped += 1
                         continue
 
@@ -755,7 +769,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
     async def async_step_add(
         self, user_input: Dict[str, Any] | None = None
     ) -> FlowResult:
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
+        coord = self._coord
         errors: Dict[str, str] = {}
 
         pending = coord.get_pending_uuids()
@@ -788,7 +802,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
 
             if not uuid or not _is_valid_uuid(uuid, model):
                 errors[CONF_UUID] = "invalid_uuid"
-            elif uuid in coord.devices:
+            elif uuid in coord.devices or coord.is_known_elsewhere(uuid):
                 errors["base"] = "already_exists"
             else:
                 name  = user_input.get(CONF_NAME, "").strip()
@@ -802,7 +816,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
                 )
                 # Module « à associer » : sinon, la trame part au prochain appui
                 # sur son bouton (marque conservée 30 min, même après redémarrage).
-                coord.start_pairing(uuid, send_now=in_pairing_mode)
+                coord.pairing.start_pairing(uuid, send_now=in_pairing_mode)
                 return self.async_create_entry(title="", data={})
 
         default_uuid  = pending[0]["uuid"]  if len(pending) == 1 else ""
@@ -834,18 +848,17 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
     # Édition d'un périphérique
     # ------------------------------------------------------------------
     async def async_step_select_edit(self, user_input=None) -> FlowResult:
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
         if user_input is not None:
             self._editing = user_input["uuid"]
             return await self.async_step_edit()
-        choices = {uid: f"{d.get('name','?')} [{d.get('model','?')}]" for uid, d in coord.devices.items()}
+        choices = self._module_choices()
         return self.async_show_form(
             step_id="select_edit",
             data_schema=vol.Schema({vol.Required("uuid"): vol.In(choices)}),
         )
 
     async def async_step_edit(self, user_input=None) -> FlowResult:
-        coord   = self.hass.data[DOMAIN][self.entry.entry_id]
+        coord   = self._coord
         current = coord.devices[self._editing]
         errors: Dict[str, str] = {}
 
@@ -856,7 +869,9 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
 
             if not _is_valid_uuid(new_uuid, user_input[CONF_MODEL]):
                 errors[CONF_UUID] = "invalid_uuid"
-            elif new_uuid != self._editing and new_uuid in coord.devices:
+            elif new_uuid != self._editing and (
+                new_uuid in coord.devices or coord.is_known_elsewhere(new_uuid)
+            ):
                 # Le nouvel UUID est celui d'un autre module : il serait écrasé
                 errors[CONF_UUID] = "already_exists"
             else:
@@ -915,18 +930,17 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
     # Suppression d'un périphérique
     # ------------------------------------------------------------------
     async def async_step_select_remove(self, user_input=None) -> FlowResult:
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
         if user_input is not None:
             self._remove_uuid = user_input["uuid"]
             return await self.async_step_confirm_remove()
-        choices = {uid: f"{d.get('name','?')} [{d.get('model','?')}]" for uid, d in coord.devices.items()}
+        choices = self._module_choices()
         return self.async_show_form(
             step_id="select_remove",
             data_schema=vol.Schema({vol.Required("uuid"): vol.In(choices)}),
         )
 
     async def async_step_confirm_remove(self, user_input=None) -> FlowResult:
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
+        coord = self._coord
         uuid = self._remove_uuid
         if user_input is not None:
             if user_input["action"] == "unpair_and_remove":
@@ -951,7 +965,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_unpair_instructions(self, user_input=None) -> FlowResult:
         """Écran d'attente du désappairage : appui sur le module puis réponse."""
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
+        coord = self._coord
         uuid = self._remove_uuid
         if self._unpair_task is None:
             self._unpair_name = coord.devices.get(uuid, {}).get("name", uuid)
@@ -967,7 +981,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
 
     @staticmethod
     async def _async_wait_unpair(coord, uuid: str) -> str:
-        return await coord.start_unpair(uuid)
+        return await coord.pairing.start_unpair(uuid)
 
     async def async_step_unpair_finish(self, user_input=None) -> FlowResult:
         """Affiche le résultat du désappairage (un message par issue)."""
@@ -985,17 +999,13 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
     # Réassociation d'un module (pose la marque « à associer »)
     # ------------------------------------------------------------------
     async def async_step_rebind(self, user_input=None) -> FlowResult:
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
-        choices = {
-            uid: f"{d.get('name','?')} [{d.get('model','?')}]"
-            for uid, d in coord.devices.items()
-            if d.get("model") in PAIRABLE_MODELS
-        }
+        coord = self._coord
+        choices = self._module_choices(PAIRABLE_MODELS)
         if not choices:
             return self.async_abort(reason="no_pairable_module")
         if user_input is not None:
             uuid = user_input["uuid"]
-            coord.start_pairing(uuid, send_now=False)
+            coord.pairing.start_pairing(uuid, send_now=False)
             return self.async_abort(
                 reason="rebind_armed",
                 description_placeholders={"uuid": uuid, "name": coord.devices[uuid].get("name", uuid)},
@@ -1010,13 +1020,9 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
     # ------------------------------------------------------------------
     async def async_step_scenes(self, user_input=None) -> FlowResult:
         """Interroge un module et crée les scènes qu'il annonce (comme Jeedom)."""
-        coord = self.hass.data[DOMAIN][self.entry.entry_id]
+        coord = self._coord
         errors: Dict[str, str] = {}
-        choices = {
-            uid: f"{d.get('name','?')} [{d.get('model','?')}]"
-            for uid, d in coord.devices.items()
-            if d.get("model") in SCENE_SOURCE_MODELS
-        }
+        choices = self._module_choices(SCENE_SOURCE_MODELS)
         if not choices:
             return self.async_abort(reason="no_scene_source")
 
