@@ -34,7 +34,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .parser import forget_dedupe, parse_manufacturer_data
+from .parser import DedupeState, parse_manufacturer_data
 from .sender import (
     async_send as hci_send,
     async_send_esphome_api,
@@ -42,12 +42,14 @@ from .sender import (
     craft_payload,
     hci_index_from_name,
     read_controller_mac,
+    redact_key,
 )
 from .const import (
     CONF_ADAPTER_MAC,
     CONF_AWAITING_PAIR,
     CONF_DEVICES,
     CONF_ESPHOME_ENTRY_ID,
+    CONF_ESPHOME_REPEAT,
     CONF_ESPHOME_SERVICE,
     CONF_HCI,
     CONF_HCI_METHOD,
@@ -55,6 +57,7 @@ from .const import (
     CONF_MAC,
     CONF_MQTT_TOPIC,
     CONF_SEND_MODE,
+    DEFAULT_ESPHOME_REPEAT,
     DEFAULT_ESPHOME_SERVICE,
     DEFAULT_MQTT_TOPIC,
     DOMAIN,
@@ -74,6 +77,9 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 _NULL_MAC = "00:00:00:00:00:00"
+
+# Clé de hass.data : échanges d'association en cours, par entry_id
+DATA_PAIRING = f"{DOMAIN}_pairing"
 
 # Durée pendant laquelle une trame binding est mémorisée en attente (secondes).
 # Si start_learn est appelé dans cette fenêtre, le périphérique est enregistré
@@ -156,7 +162,10 @@ class OdaceSFSPCoordinator:
         # Méthode d'émission locale : hcitool (défaut) ou canal de gestion du noyau
         self.hci_method: str = entry.data.get(CONF_HCI_METHOD, HCI_METHOD_HCITOOL)
         # MAC physique de l'adaptateur (distincte de dongle_mac, qui signe les trames)
-        self.adapter_mac: str = entry.data.get(CONF_ADAPTER_MAC, "")
+        # Une MAC nulle (interface fantôme enregistrée par une ancienne version) = inconnue
+        self.adapter_mac: str = (entry.data.get(CONF_ADAPTER_MAC) or "").upper()
+        if self.adapter_mac == _NULL_MAC:
+            self.adapter_mac = ""
 
         # Mode MQTT
         self.mqtt_topic: str = entry.data.get(CONF_MQTT_TOPIC, DEFAULT_MQTT_TOPIC)
@@ -164,10 +173,13 @@ class OdaceSFSPCoordinator:
         # Mode ESPHome API
         self.esphome_entry_id: str = entry.data.get(CONF_ESPHOME_ENTRY_ID, "")
         self.esphome_service:  str = entry.data.get(CONF_ESPHOME_SERVICE, DEFAULT_ESPHOME_SERVICE)
+        self.esphome_repeat:   int = entry.data.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT)
 
         self.learn_mode: bool = False
         self._learn_expires: float = 0
         self._unsub_bt = None
+        # Mémoire anti-doublons propre à cette passerelle
+        self._dedupe = DedupeState()
         # Dernier ordre envoyé — protection anti-boucle advertising
         self._last_command: Dict[str, Dict[str, Any]] = {}
         # Trames binding reçues hors mode apprentissage (mémorisées _PENDING_BINDING_TTL s)
@@ -182,6 +194,11 @@ class OdaceSFSPCoordinator:
         self._unpair_confirm_timeout: float = 15.0
         # Dernière tentative de rallumage de l'interface HCI (voir _power_on_hci)
         self._last_power_on_attempt: float = 0.0
+        # Dernier rallumage réussi (time.monotonic) : les commandes qui ont échoué
+        # pendant que l'adaptateur était éteint sont rejouées
+        self._hci_restored_at: float = float("-inf")
+        # Une seule recherche ou remise en route de l'interface à la fois
+        self._hci_recovery_lock = asyncio.Lock()
         # Modules « à associer » : UUID → échéance (voir _AWAITING_PAIR_TTL).
         # Conservés dans la configuration : un redémarrage ne les perd pas.
         now = time.time()
@@ -190,10 +207,16 @@ class OdaceSFSPCoordinator:
             for uid, expires in entry.data.get(CONF_AWAITING_PAIR, {}).items()
             if uid in self.devices and float(expires) > now
         }
+        # Échanges d'association en cours, conservés hors du coordinator : si
+        # l'intégration est rechargée entre l'envoi de la trame et la réponse du
+        # module (renommage, par exemple), la réponse doit rester reconnue.
+        exchanges = hass.data.setdefault(DATA_PAIRING, {}).setdefault(
+            entry.entry_id, {"sent": {}, "reply": {}}
+        )
         # Dernière réponse d'un module à une trame d'association : UUID → (horodatage, état)
-        self._last_pair_reply: Dict[str, tuple[float, str]] = {}
+        self._last_pair_reply: Dict[str, tuple[float, str]] = exchanges["reply"]
         # Horodatage du dernier envoi de trame pair par UUID (anti-tempête re-pairing)
-        self._last_pair_sent: Dict[str, float] = {}
+        self._last_pair_sent: Dict[str, float] = exchanges["sent"]
         # Recherche de scènes en cours : UUID du module interrogé → échéance.
         # Les réponses « scene » ne sont exploitées que dans cette fenêtre.
         self._scene_discovery_until: Dict[str, float] = {}
@@ -231,7 +254,8 @@ class OdaceSFSPCoordinator:
     async def _resolve_hci_by_mac(self) -> None:
         """Résout dynamiquement l'interface HCI si le dongle est sur un hciX inattendu.
 
-        Teste via hcitool si l'interface configurée est opérationnelle.
+        Teste si l'interface configurée est opérationnelle et porte bien l'adresse
+        de l'adaptateur choisi (deux adaptateurs réels peuvent être intervertis).
         Gère le cas Linux/BlueZ où hci0 a la même MAC que hci1 mais est DOWN
         (interface fantôme avec MAC valide, pas uniquement MAC nulle).
         Gère aussi le cas où l'interface a disparu en cours de session (re-numérotation
@@ -256,8 +280,8 @@ class OdaceSFSPCoordinator:
         updates: Dict[str, Any] = {}
         if resolved != self.hci_name:
             _LOGGER.warning(
-                "Odace SFSP — %s n'est pas opérationnelle (DOWN ou disparue)"
-                " → basculement sur %s",
+                "Odace SFSP — %s n'est pas opérationnelle (DOWN ou disparue) ou n'est plus"
+                " l'adaptateur choisi → basculement sur %s",
                 self.hci_name, resolved,
             )
             self.hci_name = resolved
@@ -289,14 +313,22 @@ class OdaceSFSPCoordinator:
         passe par le canal de gestion du noyau (méthode « noyau ») ou par hcitool.
 
         Retourne ``(nom, mac)`` :
-        - l'interface configurée si elle répond ;
+        - l'interface configurée si elle répond et porte l'adresse connue ;
+        - si elle porte une autre adresse : l'interface de l'adaptateur connu, ou à
+          défaut l'interface configurée ;
         - sinon une interface opérationnelle de remplacement ;
         - sinon une interface éteinte, mais réelle, qui a pu être rallumée ;
         - ``(None, "")`` si aucune interface ne répond.
         """
         # 1. Tester l'interface configurée
         if self._interface_operational(self.hci_name):
-            return self.hci_name, self._interface_address(self.hci_name)
+            address = self._interface_address(self.hci_name)
+            if self.adapter_mac and address and address != self.adapter_mac:
+                # Un autre adaptateur a pris ce nom : chercher le nôtre
+                for hci_name, mac in self._list_operational_interfaces():
+                    if mac == self.adapter_mac:
+                        return hci_name, mac
+            return self.hci_name, address
 
         # 2. L'interface configurée ne répond pas → chercher une alternative.
         # MAC de référence : celle de l'adaptateur physique si elle est connue,
@@ -315,8 +347,14 @@ class OdaceSFSPCoordinator:
 
         # 3. Aucune interface ne répond : un adaptateur réel (adresse valide) est
         # peut-être simplement éteint. Le rallumer, l'adaptateur connu en premier.
+        # Une tentative par minute au plus (délai partagé avec _power_on_hci).
+        now = time.time()
+        if now - self._last_power_on_attempt < 60.0:
+            return None, ""
         down = self._list_powered_off_interfaces()
         down.sort(key=lambda item: item[1] != wanted)
+        if down:
+            self._last_power_on_attempt = now
         for hci_name, mac in down:
             _LOGGER.warning("Odace SFSP — %s (%s) est éteinte → tentative de rallumage", hci_name, mac)
             error = self._interface_power_on(hci_name)
@@ -325,6 +363,8 @@ class OdaceSFSPCoordinator:
                 continue
             time.sleep(1.0)  # laisse le contrôleur terminer son initialisation
             if self._interface_operational(hci_name):
+                _LOGGER.warning("Odace SFSP — %s rallumée", hci_name)
+                self._hci_restored_at = time.monotonic()
                 return hci_name, mac
         return None, ""
 
@@ -417,7 +457,7 @@ class OdaceSFSPCoordinator:
         mfg_bytes = service_info.manufacturer_data.get(MANUFACTURER_ID)
         if not mfg_bytes:
             return
-        result = parse_manufacturer_data(mfg_bytes.hex(), service_info.address)
+        result = parse_manufacturer_data(mfg_bytes.hex(), service_info.address, self._dedupe)
         if not result:
             return
 
@@ -749,7 +789,8 @@ class OdaceSFSPCoordinator:
             return await async_send_mqtt(self.hass, self.mqtt_topic, payload)
         if self.send_mode == SEND_MODE_ESPHOME_API:
             return await async_send_esphome_api(
-                self.hass, self.esphome_entry_id, self.esphome_service, payload
+                self.hass, self.esphome_entry_id, self.esphome_service, payload,
+                self.esphome_repeat,
             )
         # Avant chaque envoi HCI, vérifier que l'interface existe encore dans
         # sysfs.  Le kernel Linux peut re-numéroter l'adaptateur BT (ex. hci1 →
@@ -762,19 +803,24 @@ class OdaceSFSPCoordinator:
                 "Odace SFSP — %s n'est plus présente dans sysfs, re-résolution...",
                 self.hci_name,
             )
-            await self._resolve_hci_by_mac()
+            async with self._hci_recovery_lock:
+                await self._resolve_hci_by_mac()
+        started = time.monotonic()
+        used = self.hci_name
         if await hci_send(self.hci_index, payload, method):
             return True
         # Échec d'émission : l'interface peut exister dans sysfs tout en étant DOWN
         # (« Network is down »), par exemple quand l'adaptateur a été renuméroté et
-        # qu'il reste une entrée fantôme. Re-tester l'interface et, si une autre
-        # répond, réessayer une fois dessus.
-        previous = self.hci_name
-        await self._resolve_hci_by_mac()
-        if self.hci_name != previous:
-            return await hci_send(self.hci_index, payload, method)
-        # Aucune autre interface : si la nôtre est éteinte, tenter de la rallumer.
-        if await self.hass.async_add_executor_job(self._power_on_hci):
+        # qu'il reste une entrée fantôme. Re-tester l'interface, la rallumer si elle
+        # est éteinte, et rejouer la commande une fois si la situation a changé
+        # depuis l'envoi, y compris grâce à une autre commande en échec au même moment.
+        async with self._hci_recovery_lock:
+            await self._resolve_hci_by_mac()
+            replay = self.hci_name != used or self._hci_restored_at >= started
+            if not replay:
+                replay = await self.hass.async_add_executor_job(self._power_on_hci)
+        if replay:
+            _LOGGER.info("Odace SFSP — commande rejouée sur %s", self.hci_name)
             return await hci_send(self.hci_index, payload, method)
         return False
 
@@ -826,7 +872,8 @@ class OdaceSFSPCoordinator:
             return False
         time.sleep(1.0)  # laisse le contrôleur terminer son initialisation
         if self._interface_operational(name):
-            _LOGGER.warning("Odace SFSP — %s rallumée, la commande est rejouée", name)
+            _LOGGER.warning("Odace SFSP — %s rallumée", name)
+            self._hci_restored_at = time.monotonic()
             return True
         _LOGGER.error("Odace SFSP — %s ne répond toujours pas après rallumage", name)
         return False
@@ -861,16 +908,18 @@ class OdaceSFSPCoordinator:
             device_for_payload,
             "advertisement", self.jeedom_key, self.dongle_mac, data,
         )
+        # La réponse du module doit passer le filtre anti-doublon, même identique à sa
+        # précédente annonce : c'est elle qui confirme (ou dément) l'état affiché de
+        # façon optimiste par l'entité. Avant l'envoi, car le module peut répondre
+        # pendant les ~0,5 s d'émission ; après, pour l'annonce qui suit.
+        self._dedupe.forget(uuid)
         if not await self._dispatch_send(payload):
             raise HomeAssistantError(
                 f"Odace SFSP : la commande {ac} n'a pas pu être envoyée au module {uuid}"
                 " (voir les journaux)"
             )
         self._last_command[uuid] = {"ac": ac, "ts": time.time()}
-        # La prochaine annonce du module doit passer le filtre anti-doublon, même si
-        # elle est identique à la précédente : c'est elle qui confirme (ou dément)
-        # l'état affiché de façon optimiste par l'entité.
-        forget_dedupe(uuid)
+        self._dedupe.forget(uuid)
         _LOGGER.info("Odace SFSP TX [%s] uuid=%s ac=%s options=%s", self.send_mode, uuid, ac, options)
 
     async def async_test_send(
@@ -920,7 +969,7 @@ class OdaceSFSPCoordinator:
             )
         if not payload:
             raise HomeAssistantError("Odace SFSP : trame impossible à construire (voir les journaux)")
-        forget_dedupe(uuid)  # la réponse du module doit remonter même si l'état est inchangé
+        self._dedupe.forget(uuid)  # la réponse du module doit remonter même si l'état est inchangé
         sent_at = time.time()
         if is_pair:
             # Fenêtre de réponse ouverte : la réponse du module sera prise en compte
@@ -961,7 +1010,8 @@ class OdaceSFSPCoordinator:
                 ", connectable" if connectable and method != HCI_METHOD_HCITOOL else "",
                 report["pair_reply"],
             )
-        return report
+        # Une trame d'association contient la clé : le compte rendu est fait pour être partagé
+        return redact_key(report, self.jeedom_key)
 
     async def async_send_pair(self, uuid: str) -> bool:
         """Envoie la trame de pairing à un périphérique commandable.
@@ -991,7 +1041,7 @@ class OdaceSFSPCoordinator:
         sent_at = time.time()
         self._last_pair_sent[uuid] = sent_at
         # La réponse du module (codes 12/13) ne doit pas être écartée comme doublon
-        forget_dedupe(uuid)
+        self._dedupe.forget(uuid)
         sent = await self._dispatch_send(payload, method)
         if not sent and self.send_mode == SEND_MODE_HCI and self.hci_method == HCI_METHOD_MGMT:
             # hcitool indisponible : dernier recours par le noyau, en annonce
@@ -1066,7 +1116,22 @@ class OdaceSFSPCoordinator:
                 self._finish_unpair(uuid, UNPAIR_NO_PRESS)
 
         self.hass.async_create_task(_cancel_after_timeout())
+        future.add_done_callback(lambda fut: self._on_unpair_future_done(uuid, fut))
         return future
+
+    @callback
+    def _on_unpair_future_done(self, uuid: str, future: asyncio.Future) -> None:
+        """Fenêtre fermée avant l'appui : ne plus réagir au bouton du module.
+
+        Si l'appui a déjà eu lieu, la trame est partie : la réponse du module reste
+        attendue et traitée normalement.
+        """
+        if not future.cancelled() or self._unpair_futures.get(uuid) is not future:
+            return
+        if uuid in self._pending_unpair:
+            self._pending_unpair.discard(uuid)
+            self._unpair_futures.pop(uuid, None)
+            _LOGGER.info("Odace SFSP — désappariage de %s annulé : fenêtre fermée", uuid)
 
     @callback
     def _finish_unpair(self, uuid: str, result: str) -> None:

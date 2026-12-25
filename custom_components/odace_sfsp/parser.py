@@ -25,22 +25,46 @@ from typing import Any, Dict, Optional
 
 _LOGGER = logging.getLogger(__name__)
 
-# Mémoire de déduplication (identique à globals.lastevent / globals.lastdata)
-_lastevent: Dict[str, str] = {}
-_lastdata: Dict[str, dict] = {}
-
 # Taille maximale des dicts de déduplication — évite la croissance illimitée
 # en cas d'exposition prolongée à des trames de nombreux UUIDs différents.
 _DEDUPE_MAX_SIZE = 200
 
 
-def _trim_dedupe() -> None:
-    """Éjecte la moitié la plus ancienne des entrées si la limite est atteinte."""
-    if len(_lastevent) > _DEDUPE_MAX_SIZE:
-        to_remove = list(_lastevent.keys())[: _DEDUPE_MAX_SIZE // 2]
-        for k in to_remove:
-            _lastevent.pop(k, None)
-            _lastdata.pop(k, None)
+class DedupeState:
+    """Mémoire anti-doublons (équivalent de globals.lastevent / globals.lastdata).
+
+    Chaque passerelle possède la sienne : toutes reçoivent les mêmes trames, et
+    une mémoire commune ferait passer pour un doublon, aux yeux de la seconde,
+    ce que la première vient de traiter.
+    """
+
+    def __init__(self) -> None:
+        self.last_event: Dict[str, str] = {}
+        self.last_data: Dict[str, dict] = {}
+
+    def trim(self) -> None:
+        """Éjecte la moitié la plus ancienne des entrées si la limite est atteinte."""
+        if len(self.last_event) > _DEDUPE_MAX_SIZE:
+            for uuid in list(self.last_event)[: _DEDUPE_MAX_SIZE // 2]:
+                self.forget(uuid)
+
+    def forget(self, uuid: str) -> None:
+        """Oublie la dernière trame mémorisée pour ``uuid``.
+
+        La prochaine annonce du module est alors toujours transmise, même
+        identique à la précédente, ce qui permet de recaler l'état affiché.
+        """
+        uuid = uuid.lower()
+        self.last_event.pop(uuid, None)
+        self.last_data.pop(uuid, None)
+
+    def clear(self) -> None:
+        self.last_event.clear()
+        self.last_data.clear()
+
+
+# Mémoire utilisée quand l'appelant n'en fournit pas (script de validation)
+_default_dedupe = DedupeState()
 
 
 def _reconstruct_full_trame(mfg_hex: str) -> str:
@@ -55,13 +79,22 @@ def _reconstruct_full_trame(mfg_hex: str) -> str:
     return "0201061bffb602" + mfg_hex
 
 
-def parse_manufacturer_data(mfg_hex: str, mac: str) -> Optional[Dict[str, Any]]:
+def parse_manufacturer_data(
+    mfg_hex: str, mac: str, dedupe: DedupeState | None = None
+) -> Optional[Dict[str, Any]]:
     """Parse des bytes manufacturer-data hexadecimal (sans company id)."""
-    return parse_trame(_reconstruct_full_trame(mfg_hex), mac)
+    return parse_trame(_reconstruct_full_trame(mfg_hex), mac, dedupe)
 
 
-def parse_trame(trame: str, mac: str) -> Optional[Dict[str, Any]]:
-    """Parse une trame advertising complète (même logique que Jeedom)."""
+def parse_trame(
+    trame: str, mac: str, dedupe: DedupeState | None = None
+) -> Optional[Dict[str, Any]]:
+    """Parse une trame advertising complète (même logique que Jeedom).
+
+    ``dedupe`` : mémoire anti-doublons de la passerelle qui reçoit la trame.
+    """
+    if dedupe is None:
+        dedupe = _default_dedupe
     try:
         trame = trame.lower()
         if trame[0:14] not in ("0201041bffb602", "0201061bffb602"):
@@ -72,8 +105,8 @@ def parse_trame(trame: str, mac: str) -> Optional[Dict[str, Any]]:
         # Normalisation : on neutralise l'octet de répétition pour la
         # déduplication (globals.lastevent = cleanedtrame).
         cleaned = trame[0:30] + "00" + trame[32:]
-        ignore = uuid in _lastevent and _lastevent[uuid] == cleaned
-        _lastevent[uuid] = cleaned
+        ignore = dedupe.last_event.get(uuid) == cleaned
+        dedupe.last_event[uuid] = cleaned
 
         result: Dict[str, Any] = {
             "mac": mac,
@@ -120,11 +153,11 @@ def parse_trame(trame: str, mac: str) -> Optional[Dict[str, Any]]:
         if (
             result.get("model") != "switch"
             and data.get("type") != "binding"
-            and _lastdata.get(uuid) == data
+            and dedupe.last_data.get(uuid) == data
         ):
             return None
-        _lastdata[uuid] = dict(data)
-        _trim_dedupe()
+        dedupe.last_data[uuid] = dict(data)
+        dedupe.trim()
 
         _LOGGER.debug(trame)
         _LOGGER.debug(string)
@@ -383,19 +416,6 @@ def _parse_groups(trame: str, string: str, data: dict, offset: int) -> str:
     return string
 
 
-def forget_dedupe(uuid: str) -> None:
-    """Oublie la dernière trame mémorisée pour ``uuid``.
-
-    Appelé après l'envoi d'une commande : la prochaine annonce du module est
-    alors toujours transmise, même identique à la précédente, ce qui permet de
-    recaler l'état affiché si la commande n'a pas été reçue par le module.
-    """
-    uuid = uuid.lower()
-    _lastevent.pop(uuid, None)
-    _lastdata.pop(uuid, None)
-
-
 def reset_dedupe() -> None:
-    """Remise à zéro de l'état de déduplication (utile pour les tests)."""
-    _lastevent.clear()
-    _lastdata.clear()
+    """Remise à zéro de la mémoire anti-doublons par défaut (utile pour les tests)."""
+    _default_dedupe.clear()

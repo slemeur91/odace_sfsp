@@ -51,6 +51,10 @@ MAC_DISCOVERY_TIMEOUT = 8
 CONF_ESPHOME_ENTRY_ID = "esphome_entry_id"   # entry_id de la config entry ESPHome
 CONF_ESPHOME_SERVICE  = "esphome_service"    # nom du service ESPHome (ex: odace_send)
 DEFAULT_ESPHOME_SERVICE = "odace_send"       # service par défaut attendu dans le firmware
+# Nombre d'appels du service par commande. Le firmware documenté diffuse déjà la
+# trame pendant 0,5 s à chaque appel : un seul suffit.
+CONF_ESPHOME_REPEAT = "esphome_repeat"
+DEFAULT_ESPHOME_REPEAT = 1
 
 # Modèles supportés
 MODEL_DCL = "dcl"

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import binascii
 import logging
+import re
 import secrets
 from typing import Any, Dict
 
@@ -130,7 +131,8 @@ def _compute_buffer(dongle_mac: str, trame: str) -> bytes:
     ).lower()
     replaced = trame[22:30] + "FF" + trame[32:]
     payload = replaced.replace(" ", "").lower()
-    _LOGGER.debug("Mac payload is %s%s", mac, payload)
+    if trame[22:24].upper() != GATEWAY["binding"]:  # une trame d'association contient la clé
+        _LOGGER.debug("Mac payload is %s%s", mac, payload)
     return binascii.unhexlify(mac + payload)
 
 
@@ -167,8 +169,33 @@ def craft_payload(
         return ""
     cmac_short = hashed[:8]
     payload = (frame + cmac_short).upper()
-    _LOGGER.debug("Final payload is %s", payload)
+    _LOGGER.debug("Final payload is %s", redact_payload(payload))
     return payload
+
+
+def redact_payload(payload: str) -> str:
+    """Trame prête à être journalisée : la clé d'une trame d'association est masquée.
+
+    Une trame d'association transporte la clé Jeedom en clair (caractères 30 à
+    53). Une commande ne la contient pas et est retournée telle quelle.
+    """
+    p = payload.replace(" ", "").upper()
+    if p[22:24] == GATEWAY["binding"]:
+        return p[:30] + "*" * len(p[30:54]) + p[54:]
+    return p
+
+
+def redact_key(value: Any, key: str) -> Any:
+    """Masque la clé Jeedom dans un compte rendu (dictionnaires et listes compris)."""
+    if not key:
+        return value
+    if isinstance(value, dict):
+        return {k: redact_key(v, key) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_key(v, key) for v in value]
+    if isinstance(value, str):
+        return re.sub(re.escape(key), "*" * len(key), value, flags=re.IGNORECASE)
+    return value
 
 
 def validate_payload(payload: str) -> bool:
@@ -228,14 +255,21 @@ async def _hcitool(hci_index: int, args: str) -> int | None:
         out, err = await asyncio.wait_for(proc.communicate(), _TOOL_TIMEOUT)
     except asyncio.TimeoutError:
         proc.kill()
-        await proc.wait()
+        try:
+            # Un processus bloqué dans le noyau peut ignorer kill : ne pas l'attendre
+            await asyncio.wait_for(proc.wait(), 1.0)
+        except asyncio.TimeoutError:
+            pass
         _LOGGER.error(
             "hcitool bloqué plus de %.0f s sur hci%d (adaptateur qui ne répond plus ?) : abandon",
             _TOOL_TIMEOUT, hci_index,
         )
         return _HCITOOL_FAILED
     if proc.returncode != 0:
-        _LOGGER.warning("hcitool failed (%s): %s", " ".join(cmd), err.decode(errors="ignore"))
+        # Seul le code de la commande est journalisé : la trame peut contenir la clé
+        _LOGGER.warning(
+            "hcitool failed (hci%d, cmd %s): %s", hci_index, args[:11], err.decode(errors="ignore").strip()
+        )
         return _HCITOOL_FAILED
     # Command Complete : <ncmd> <opcode lo> <opcode hi> <status> ...
     text = out.decode(errors="ignore")
@@ -290,20 +324,21 @@ async def _send_legacy(hci_index: int, payload_spaced: str) -> bool:
     # Sur la plupart des chipsets BLE, scan et advertising sont mutuellement
     # exclusifs : si BlueZ maintient le scan actif, cmd 0x000a 01 peut être
     # ignoré ou produire une trame corrompue → CMAC invalide → module rejette.
-    await _hcitool(hci_index, "0x08 0x000c 00 00")
+    if await _hcitool(hci_index, "0x08 0x000c 00 00") == _HCITOOL_FAILED:
+        return False  # interface injoignable : inutile d'enchaîner les commandes
     await asyncio.sleep(0.05)  # laisse le contrôleur sortir du mode scan
 
     data_status = await _hcitool(hci_index, f"0x08 0x0008 1F {payload_spaced}")
     if data_status not in (0, None):
-        # Trame non chargée : rien ne sera émis. Rétablir le scan avant de sortir.
-        await _hcitool(hci_index, "0x08 0x000c 01 00")
+        # Trame non chargée : rien ne sera émis.
         if data_status == _HCITOOL_FAILED:
             _LOGGER.error("hci%d : émission impossible, hcitool ne peut pas piloter l'interface", hci_index)
-        else:
-            _LOGGER.error(
-                "hci%d : le contrôleur refuse la trame en mode legacy (status 0x%02x) : rien n'a été émis",
-                hci_index, data_status,
-            )
+            return False
+        await _hcitool(hci_index, "0x08 0x000c 01 00")  # rétablir le scan avant de sortir
+        _LOGGER.error(
+            "hci%d : le contrôleur refuse la trame en mode legacy (status 0x%02x) : rien n'a été émis",
+            hci_index, data_status,
+        )
         return False
     await _hcitool(hci_index, "0x08 0x0006 A0 00 A0 00 03 00 00 00 00 00 00 00 00 07 00")
     status = await _hcitool(hci_index, "0x08 0x000a 01")
@@ -335,10 +370,10 @@ async def async_send(hci_index: int, payload: str, method: str = HCI_METHOD_HCIT
     lorsque plusieurs turn_on arrivent simultanément (ex. scène de pièce).
     """
     if not validate_payload(payload):
-        _LOGGER.error("Payload invalide, envoi HCI annulé : %s", payload)
+        _LOGGER.error("Payload invalide, envoi HCI annulé : %s", redact_payload(payload))
         return False
     payload_spaced = " ".join(payload[i : i + 2] for i in range(0, len(payload), 2)).upper()
-    _LOGGER.info("Send to BLE [HCI hci%d]: %s", hci_index, payload_spaced)
+    _LOGGER.info("Send to BLE [HCI hci%d]: %s", hci_index, redact_payload(payload))
 
     async with _get_hci_lock(hci_index):
         if method == HCI_METHOD_MGMT:
@@ -350,8 +385,11 @@ async def async_send(hci_index: int, payload: str, method: str = HCI_METHOD_HCIT
         if status == 0:
             return True
         if status == _HCITOOL_FAILED:
-            _LOGGER.debug("hci%d : hcitool en échec sur l'advertising étendu, tentative legacy", hci_index)
-        elif status is None:
+            # hcitool absent, bloqué, ou interface injoignable : les commandes legacy
+            # échoueraient de la même façon, après autant de délais d'attente.
+            _LOGGER.error("hci%d : émission impossible, hcitool ne peut pas piloter l'interface", hci_index)
+            return False
+        if status is None:
             _LOGGER.warning(
                 "hci%d : impossible de lire le status HCI (output hcitool inattendu)"
                 " — tentative legacy",
@@ -378,7 +416,7 @@ async def async_send_mqtt(hass, topic: str, payload: str) -> bool:
     Retourne True si la publication a réussi, False sinon.
     """
     if not validate_payload(payload):
-        _LOGGER.warning("Payload invalide, envoi MQTT annulé : %s", payload)
+        _LOGGER.warning("Payload invalide, envoi MQTT annulé : %s", redact_payload(payload))
         return False
 
     payload_clean = payload.replace(" ", "").upper()
@@ -393,7 +431,7 @@ async def async_send_mqtt(hass, topic: str, payload: str) -> bool:
             return False
 
         await ha_mqtt.async_publish(hass, topic, payload_clean, qos=1, retain=False)
-        _LOGGER.info("Send to BLE [ESP32 MQTT %s]: %s", topic, payload_clean)
+        _LOGGER.info("Send to BLE [ESP32 MQTT %s]: %s", topic, redact_payload(payload))
         return True
 
     except Exception as err:
@@ -405,18 +443,18 @@ async def async_send_mqtt(hass, topic: str, payload: str) -> bool:
 # Mode ESPHome API — envoi via service natif ESPHome
 # ---------------------------------------------------------------------------
 
-# Fenêtre de diffusion répétée : réplique le comportement du mode HCI, où le
-# contrôleur radio retransmet le même paquet d'advertising en boucle pendant
-# ~0.5s (cf. async_send : enable adv → sleep(0.5) → disable adv). Côté ESPHome,
-# l'appel de service est fire-and-forget et ne contrôle pas la durée de
-# diffusion radio ; on imite donc la fenêtre en rappelant le service à
-# intervalle court pendant la même durée totale — seule la "couche proxy"
-# (le firmware ESP32 qui reçoit l'appel et pilote réellement le radio) diffère.
-_ESPHOME_BROADCAST_DURATION = 0.5
-_ESPHOME_BROADCAST_INTERVAL = 0.1
+# Durée d'un appel : le firmware documenté diffuse la trame pendant 0,5 s et ne
+# traite rien d'autre pendant ce temps. On attend la même durée (avec une petite
+# marge) avant l'appel suivant, pour ne pas empiler les commandes dans l'ESP32.
+_ESPHOME_CALL_DURATION = 0.55
+
+# Verrous ESPHome — une émission à la fois par ESP32
+_esphome_locks: dict[str, asyncio.Lock] = {}
 
 
-async def async_send_esphome_api(hass, entry_id: str, service_name: str, payload: str) -> bool:
+async def async_send_esphome_api(
+    hass, entry_id: str, service_name: str, payload: str, repeat: int = 1
+) -> bool:
     """Envoie la trame BLE via un service custom déclaré dans le firmware ESPHome.
 
     Le device ESPHome doit exposer un service ``service_name`` (ex: ``odace_send``)
@@ -428,14 +466,13 @@ async def async_send_esphome_api(hass, entry_id: str, service_name: str, payload
     ``entry_id`` est l'entry_id de la config entry ESPHome dans HA.
     Le nom du device (slug) est déduit du titre de cette config entry.
 
-    Pour reproduire fidèlement le mode HCI (qui maintient l'advertising actif
-    pendant ~0.5s, le contrôleur retransmettant le paquet en continu durant
-    cette fenêtre), le service ESPHome est rappelé à intervalle régulier
-    (``_ESPHOME_BROADCAST_INTERVAL``) pendant ``_ESPHOME_BROADCAST_DURATION``
-    secondes — seule la couche proxy (firmware ESP32) change.
+    Le firmware documenté répète lui-même la trame pendant 0,5 s à chaque appel :
+    un seul appel (``repeat`` = 1) équivaut au mode HCI. ``repeat`` sert aux
+    firmwares personnels dont le service n'émet que brièvement. Les commandes
+    sont envoyées l'une après l'autre.
     """
     if not validate_payload(payload):
-        _LOGGER.warning("Payload invalide, envoi ESPHome API annulé : %s", payload)
+        _LOGGER.warning("Payload invalide, envoi ESPHome API annulé : %s", redact_payload(payload))
         return False
 
     payload_clean = payload.replace(" ", "").upper()
@@ -486,29 +523,20 @@ async def async_send_esphome_api(hass, entry_id: str, service_name: str, payload
                 )
                 return False
 
-        # Fenêtre de diffusion répétée (équivalent du "enable adv → 0.5s → disable"
-        # côté HCI) : on rappelle le service à intervalle régulier pendant toute
-        # la durée de la fenêtre, pour maximiser les chances que le module
-        # (en scan passif) capte au moins une retransmission.
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        sent = 0
-        while True:
-            await hass.services.async_call(
-                "esphome",
-                ha_service,
-                {"payload": payload_clean},
-                blocking=False,
-            )
-            sent += 1
-            elapsed = loop.time() - start
-            if elapsed + _ESPHOME_BROADCAST_INTERVAL >= _ESPHOME_BROADCAST_DURATION:
-                break
-            await asyncio.sleep(_ESPHOME_BROADCAST_INTERVAL)
+        repeat = max(1, int(repeat))
+        async with _esphome_locks.setdefault(entry_id, asyncio.Lock()):
+            for _ in range(repeat):
+                await hass.services.async_call(
+                    "esphome",
+                    ha_service,
+                    {"payload": payload_clean},
+                    blocking=False,
+                )
+                await asyncio.sleep(_ESPHOME_CALL_DURATION)
 
         _LOGGER.info(
-            "Send to BLE [ESPHome API esphome.%s]: %s (%d envois sur ~%.1fs)",
-            ha_service, payload_clean, sent, _ESPHOME_BROADCAST_DURATION,
+            "Send to BLE [ESPHome API esphome.%s]: %s (%d appel(s))",
+            ha_service, redact_payload(payload), repeat,
         )
         return True
 

@@ -14,6 +14,7 @@ from homeassistant.helpers import config_validation as cv, device_registry as dr
 from .const import (
     AC,
     CONF_ESPHOME_ENTRY_ID,
+    CONF_ESPHOME_REPEAT,
     CONF_ESPHOME_SERVICE,
     CONF_HCI,
     CONF_HCI_METHOD,
@@ -21,6 +22,7 @@ from .const import (
     CONF_MAC,
     CONF_MQTT_TOPIC,
     CONF_SEND_MODE,
+    DEFAULT_ESPHOME_REPEAT,
     DEFAULT_ESPHOME_SERVICE,
     DEFAULT_HCI,
     DEFAULT_MQTT_TOPIC,
@@ -156,6 +158,10 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 "Odace SFSP : UUID de 6 caractères hexadécimaux attendu (8 pour une scène)"
             )
         coord = _coordinator_for(hass, uuid)
+        if uuid in coord.devices:
+            # L'écraser le marquerait « à associer » : l'appui suivant sur son bouton
+            # désassocierait un module qui fonctionne.
+            raise HomeAssistantError(f"Odace SFSP : le module {uuid} existe déjà")
         # Comme le menu « Ajouter un module » : association immédiate si le module
         # vient d'émettre un binding, sinon au prochain appui sur son bouton.
         in_pairing_mode = any(p["uuid"] == uuid for p in coord.get_pending_uuids())
@@ -240,6 +246,7 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         or data.get(CONF_JEEDOM_KEY, "") != coord.jeedom_key
         or data.get(CONF_ESPHOME_ENTRY_ID, "") != coord.esphome_entry_id
         or data.get(CONF_ESPHOME_SERVICE, DEFAULT_ESPHOME_SERVICE) != coord.esphome_service
+        or data.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT) != coord.esphome_repeat
     ):
         await hass.config_entries.async_reload(entry.entry_id)
 

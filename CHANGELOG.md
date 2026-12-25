@@ -4,6 +4,30 @@ Toutes les évolutions notables de l'intégration Schneider Odace SFSP sont cons
 
 Le détail de chaque version, bêtas comprises, est disponible sur la page des [releases](https://github.com/slemeur91/odace_sfsp/releases).
 
+## [2.2.2] - 2026-12-25
+
+Version corrective. Aucun module n'est à réassocier.
+
+### Confidentialité
+
+- La clé Jeedom apparaissait en clair dans les journaux lors d'une association, et dans le compte rendu de `test_send` avec `ac: pair`. Elle est désormais masquée. Avant de partager des journaux d'une version antérieure, la masquer à la main.
+
+### Corrections
+
+- Plusieurs contrôleurs : les états des modules du second contrôleur n'étaient pas mis à jour, le premier consommant les trames. Chaque contrôleur a maintenant son propre filtre anti-doublons.
+- Désappairage : fermer la fenêtre avant d'appuyer sur le module annule réellement la demande. Auparavant, un appui dans la minute suivante désappairait et supprimait quand même le module.
+- Association : si l'intégration est rechargée pendant l'échange (renommage d'un module, par exemple), la réponse du module est toujours prise en compte.
+- Service `add_device` : un UUID déjà enregistré est refusé, au lieu d'écraser le module et de le marquer « à associer ».
+- Adaptateur Bluetooth : si deux adaptateurs réels sont intervertis au démarrage, l'intégration retrouve celui qui a été choisi grâce à son adresse MAC.
+- Adaptateur éteint au moment d'une commande : une fois l'adaptateur rallumé, la commande est renvoyée au lieu d'être signalée en échec. Le rallumage est tenté une fois par minute au plus.
+- `hcitool` bloqué : l'envoi est abandonné dès le premier échec (environ 5 secondes au lieu de 20).
+- Volet déjà ouvert ou fermé : une commande vers la même position ne l'affiche plus en mouvement pendant 2 minutes.
+
+### Mode ESPHome
+
+- Le service de l'ESP32 est appelé une seule fois par commande au lieu de cinq, car le firmware documenté diffuse déjà la trame pendant 0,5 seconde. Les commandes sont envoyées l'une après l'autre et ne s'accumulent plus dans l'ESP32.
+- Nouveau réglage « Nombre d'appels du service par commande » dans **Configurer → Réseau** (1 par défaut), à augmenter seulement pour un firmware personnel qui n'émet que brièvement.
+
 ## [2.2.1] - 2026-11-11
 
 Version corrective, recommandée à tous, en particulier si l'adaptateur Bluetooth apparaît tantôt en `hci0`, tantôt en `hci1`.

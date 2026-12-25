@@ -48,6 +48,7 @@ from .const import (
     CONF_ADAPTER_MAC,
     CONF_DEVICES,
     CONF_ESPHOME_ENTRY_ID,
+    CONF_ESPHOME_REPEAT,
     CONF_ESPHOME_SERVICE,
     CONF_HCI,
     CONF_HCI_METHOD,
@@ -57,6 +58,7 @@ from .const import (
     CONF_NAME,
     CONF_SEND_MODE,
     CONF_UUID,
+    DEFAULT_ESPHOME_REPEAT,
     DEFAULT_ESPHOME_SERVICE,
     DEFAULT_HCI,
     DEFAULT_MQTT_TOPIC,
@@ -488,6 +490,7 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
                             **self.entry.data,
                             CONF_ESPHOME_ENTRY_ID: entry_id,
                             CONF_ESPHOME_SERVICE:  service,
+                            CONF_ESPHOME_REPEAT:   user_input.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT),
                             CONF_MAC:              esp32_mac,
                         },
                     )
@@ -501,6 +504,12 @@ class OdaceSFSPOptionsFlow(config_entries.OptionsFlow):
                 network_schema[vol.Required(CONF_ESPHOME_SERVICE, default=default_svc)] = vol.In(available_services)
             else:
                 network_schema[vol.Required(CONF_ESPHOME_SERVICE, default=current_service)] = str
+            network_schema[
+                vol.Required(
+                    CONF_ESPHOME_REPEAT,
+                    default=self.entry.data.get(CONF_ESPHOME_REPEAT, DEFAULT_ESPHOME_REPEAT),
+                )
+            ] = vol.All(vol.Coerce(int), vol.Range(min=1, max=10))
 
             return self.async_show_form(
                 step_id="network",

@@ -73,7 +73,13 @@
         "data": {
           "hci": "Contrôleur Bluetooth",
           "mac": "Adresse MAC Bluetooth de l'ESP32",
-          "mqtt_topic": "Topic MQTT"
+          "mqtt_topic": "Topic MQTT",
+          "esphome_entry_id": "Appareil ESPHome",
+          "esphome_service": "Service d'envoi",
+          "esphome_repeat": "Nombre d'appels du service par commande"
+        },
+        "data_description": {
+          "esphome_repeat": "1 convient au firmware documenté, qui diffuse la trame pendant 0,5 s. À augmenter seulement si votre firmware n'émet que brièvement et que des commandes sont perdues."
         }
       },
       "advanced": {

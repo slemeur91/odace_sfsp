@@ -73,7 +73,13 @@
         "data": {
           "hci": "Bluetooth controller",
           "mac": "ESP32 Bluetooth MAC address",
-          "mqtt_topic": "MQTT topic"
+          "mqtt_topic": "MQTT topic",
+          "esphome_entry_id": "ESPHome device",
+          "esphome_service": "Send service",
+          "esphome_repeat": "Service calls per command"
+        },
+        "data_description": {
+          "esphome_repeat": "1 suits the documented firmware, which broadcasts the frame for 0.5 s. Increase it only if your firmware transmits briefly and commands are lost."
         }
       },
       "advanced": {

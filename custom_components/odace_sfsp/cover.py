@@ -10,6 +10,7 @@ donc 0 = ouvert et 100 = fermé).
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Dict
 
 from homeassistant.components.cover import (
@@ -94,6 +95,8 @@ class OdaceSFSPCover(CoverEntity, RestoreEntity):
         self._attr_is_opening = False
         self._attr_is_closing = False
         self._cancel_move_timeout = None
+        # Dernière annonce reçue : (libellé, horodatage)
+        self._last_report: tuple[str, float] = ("", 0.0)
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._uuid)},
             name=self._attr_name,
@@ -151,6 +154,7 @@ class OdaceSFSPCover(CoverEntity, RestoreEntity):
             return
         label = data.get("label", "")
         position = data.get("value")
+        self._last_report = (label, time.monotonic())
 
         if label == "Ouvert":
             self._attr_current_cover_position = 100
@@ -189,15 +193,29 @@ class OdaceSFSPCover(CoverEntity, RestoreEntity):
     # Commands
     # ------------------------------------------------------------------
 
+    def _already_reported(self, label: str, since: float) -> bool:
+        """Le module a-t-il annoncé cette fin de course pendant l'envoi de la commande ?
+
+        C'est le cas d'un volet déjà ouvert à qui l'on redemande l'ouverture : il ne
+        bougera pas, il ne faut donc pas l'afficher en mouvement.
+        """
+        return self._last_report[0] == label and self._last_report[1] >= since
+
     async def async_open_cover(self, **kwargs: Any) -> None:
+        start = time.monotonic()
         await self._coord.async_send_command(self._uuid, "up")
+        if self._already_reported("Ouvert", start):
+            return
         self._attr_is_opening = True
         self._attr_is_closing = False
         self._refresh_move_timeout()
         self.async_write_ha_state()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
+        start = time.monotonic()
         await self._coord.async_send_command(self._uuid, "down")
+        if self._already_reported("Fermé", start):
+            return
         self._attr_is_closing = True
         self._attr_is_opening = False
         self._refresh_move_timeout()
